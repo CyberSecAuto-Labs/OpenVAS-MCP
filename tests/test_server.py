@@ -428,7 +428,30 @@ class TestListTasks:
         assert isinstance(rows, list)
         assert rows[0]["host_count"] is None
         assert gmp_session_mock.get_targets.call_count == 2
-        assert any(r.getMessage() == "target paging capped" for r in caplog.records)
+        capped = [r for r in caplog.records if r.getMessage() == "target paging capped"]
+        assert len(capped) == 1
+        assert capped[0].unresolved == 1
+        assert capped[0].resolved == 2
+
+    def test_target_paging_cap_applies_without_needed(self, monkeypatch, caplog):
+        """needed=None still honours the cap; there is no referenced set to count."""
+        from unittest.mock import MagicMock
+
+        from openvas_mcp import server
+
+        monkeypatch.setattr(server.cfg, "target_max_pages", 1)
+        gmp = MagicMock()
+        gmp.get_targets.side_effect = [
+            _targets_page_xml([(_VALID_UUID, "1")], start=1, filtered=2),
+            _targets_page_xml([(_VALID_UUID2, "2")], start=2, filtered=2),
+        ]
+        with caplog.at_level("WARNING", logger="openvas_mcp.server"):
+            counts = server._fetch_target_host_counts(gmp)
+        assert counts == {_VALID_UUID: 1}
+        assert gmp.get_targets.call_count == 1
+        capped = [r for r in caplog.records if r.getMessage() == "target paging capped"]
+        assert len(capped) == 1
+        assert not hasattr(capped[0], "unresolved")
 
     async def test_zero_target_page_cap_is_unlimited(self, gmp_session_mock, monkeypatch):
         from openvas_mcp import server

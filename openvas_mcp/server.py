@@ -223,9 +223,10 @@ def _fetch_target_host_counts(gmp: Any, needed: set[str] | None = None) -> dict[
     that was asked for.
 
     With `needed`, paging stops as soon as every UUID in it has been seen; None
-    reads every target. At most cfg.target_max_pages pages are read (0 = no
-    limit), so a large estate costs a bounded number of GMP calls; a target past
-    the cap is simply absent, which callers report as host_count null.
+    asks for every target. Either way at most cfg.target_max_pages pages are read
+    (0 = no limit), so a large estate costs a bounded number of GMP calls; a
+    target past the cap is simply absent, which callers report as host_count
+    null. A caller that must see every target has to set the cap to 0.
     """
     counts: dict[str, int | None] = {}
     if needed is not None and not needed:
@@ -248,10 +249,10 @@ def _fetch_target_host_counts(gmp: Any, needed: set[str] | None = None) -> dict[
         if needed is not None and needed <= counts.keys():
             return counts
         if cap > 0 and pages >= cap:
-            logger.warning(
-                "target paging capped",
-                extra={"cap": cap, "resolved": len(counts), "total": total},
-            )
+            extra: dict[str, Any] = {"cap": cap, "resolved": len(counts), "total": total}
+            if needed is not None:
+                extra["unresolved"] = len(needed - counts.keys())
+            logger.warning("target paging capped", extra=extra)
             return counts
 
 
