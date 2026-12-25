@@ -178,10 +178,14 @@ class TestListTasks:
         wall_clock = emitted[:19]
         assert isinstance(await list_tasks(filter_string=f"last<{wall_clock} rows=1"), list)
 
-    async def test_every_target_resolved_for_the_host_count_join(self, gvm):
+    async def test_every_target_resolved_for_the_host_count_join(self, gvm, monkeypatch):
         """The join pages past gvmd's row cap, so it sees every target gvmd counts."""
+        from openvas_mcp import server
         from openvas_mcp.server import _fetch_target_host_counts
 
+        # Lift GVM_TARGET_MAX_PAGES: it applies with needed=None too, and would
+        # otherwise fail this test on an estate larger than cap x Max Rows Per Page.
+        monkeypatch.setattr(server.cfg, "target_max_pages", 0)
         filtered = int(gvm.get_targets(filter_string="rows=1").findtext("target_count/filtered"))
         assert len(_fetch_target_host_counts(gvm)) == filtered
 

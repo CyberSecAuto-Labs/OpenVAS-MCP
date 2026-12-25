@@ -67,12 +67,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           ref: ${{ github.event.workflow_run.head_branch }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -103,7 +103,7 @@ jobs:
           mv coverage-integration/.coverage .coverage.integration
           coverage combine .coverage.unit .coverage.integration
           coverage xml
-          genbadge coverage -i coverage.xml -o coverage-badge.svg
+          genbadge coverage -l -i coverage.xml -o coverage-badge.svg
 
       - name: Push badge to badges branch
         run: |
