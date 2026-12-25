@@ -182,6 +182,25 @@ class TestListTargets:
         gmp_session_mock.get_targets.return_value = _target_xml(max_hosts="unknown")
         assert (await list_targets())[0]["host_count"] is None
 
+    async def test_returns_targets_from_every_page(self, gmp_session_mock):
+        """gvmd answers an unfiltered request with one short page and drops the rest."""
+        pages = {
+            "rows=-1 first=1": _targets_page_xml([(_VALID_UUID, "1"), (_VALID_UUID2, "2")], 1, 3),
+            "rows=-1 first=3": _targets_page_xml([(_VALID_UUID3, "3")], 3, 3),
+        }
+        gmp_session_mock.get_targets.side_effect = lambda filter_string="": pages.get(
+            filter_string, _targets_page_xml([(_VALID_UUID, "1")], 1, 3)
+        )
+        assert [t["id"] for t in await list_targets()] == [_VALID_UUID, _VALID_UUID2, _VALID_UUID3]
+
+    async def test_paging_stops_at_the_page_cap(self, gmp_session_mock, monkeypatch):
+        monkeypatch.setattr("openvas_mcp.server.cfg.target_max_pages", 1)
+        gmp_session_mock.get_targets.side_effect = lambda filter_string="": _targets_page_xml(
+            [(_VALID_UUID, "1")], 1, 3
+        )
+        assert [t["id"] for t in await list_targets()] == [_VALID_UUID]
+        gmp_session_mock.get_targets.assert_called_once_with(filter_string="rows=-1 first=1")
+
 
 # ---------------------------------------------------------------------------
 # list_scan_configs / list_scanners
