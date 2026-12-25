@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 _VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 _VALID_TRANSPORTS = {"stdio", "sse", "streamable-http"}
+_VALID_FILTER_VALIDATION = {"strict", "warn"}
 
 
 @dataclass
@@ -26,8 +27,11 @@ class Config:
     mcp_api_keys: str = field(repr=False)
     mcp_policy_file: str
     mcp_allow_unauthenticated: bool
+    # strict: reject a filter term gvmd would silently drop; warn: log it and pass it through
+    mcp_filter_validation: str
     scan_poll_timeout: int  # max seconds get_scan_status will poll before returning timeout error
     report_max_results: int  # max results returned by fetch_scan_results; 0 = unlimited
+    target_max_pages: int  # max get_targets pages list_tasks reads for host_count; 0 = unlimited
 
     @classmethod
     def from_env(cls) -> Config:
@@ -55,6 +59,13 @@ class Config:
         except ValueError:
             raise ValueError(f"MCP_PORT must be an integer, got: {raw_mcp_port!r}") from None
 
+        filter_validation = os.environ.get("MCP_FILTER_VALIDATION", "strict").lower()
+        if filter_validation not in _VALID_FILTER_VALIDATION:
+            raise ValueError(
+                f"MCP_FILTER_VALIDATION must be one of {sorted(_VALID_FILTER_VALIDATION)}, "
+                f"got: {filter_validation!r}"
+            )
+
         raw_poll_timeout = os.environ.get("GVM_SCAN_POLL_TIMEOUT", "3600")
         try:
             scan_poll_timeout = int(raw_poll_timeout)
@@ -75,6 +86,16 @@ class Config:
                 f"GVM_REPORT_MAX_RESULTS must be a non-negative integer, got: {raw_max_results!r}"
             ) from None
 
+        raw_max_pages = os.environ.get("GVM_TARGET_MAX_PAGES", "10")
+        try:
+            target_max_pages = int(raw_max_pages)
+            if target_max_pages < 0:
+                raise ValueError
+        except ValueError:
+            raise ValueError(
+                f"GVM_TARGET_MAX_PAGES must be a non-negative integer, got: {raw_max_pages!r}"
+            ) from None
+
         return cls(
             socket_path=os.environ.get("GVM_SOCKET_PATH", "/run/gvmd/gvmd.sock"),
             host=os.environ.get("GVM_HOST", ""),
@@ -92,8 +113,10 @@ class Config:
             mcp_policy_file=os.environ.get("MCP_POLICY_FILE", ""),
             mcp_allow_unauthenticated=os.environ.get("MCP_ALLOW_UNAUTHENTICATED", "").lower()
             in ("1", "true", "yes"),
+            mcp_filter_validation=filter_validation,
             scan_poll_timeout=scan_poll_timeout,
             report_max_results=report_max_results,
+            target_max_pages=target_max_pages,
         )
 
     def missing_required(self) -> list[str]:
