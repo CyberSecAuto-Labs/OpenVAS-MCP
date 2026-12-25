@@ -449,6 +449,42 @@ def _validate_filter(
     return None
 
 
+def _split_hosts(hosts: str) -> list[str]:
+    """Split a GVM host list, which may be separated by commas or newlines."""
+    return [h.strip() for h in re.split(r"[,\r\n]", hosts) if h.strip()]
+
+
+def _launch_host_error(
+    gmp: Any, identity: ClientIdentity | None, tool: str, target_id: str
+) -> dict[str, Any] | None:
+    """Return a forbidden error unless policy allows every host of the target.
+
+    A target may predate the policy or come from outside MCP, so the check made by
+    create_target is not enough. Fails closed: a target with no readable hosts is
+    denied. The denied hosts are logged but not returned, because the caller supplied
+    only a UUID and may not know them.
+    """
+    policy = get_policy()
+    if not policy.restricts_hosts(identity):
+        return None
+    hosts: list[str] = []
+    if target_id:
+        hosts = _split_hosts(_elem_text(gmp.get_target(target_id).find("target"), "hosts"))
+    denied = [h for h in hosts if not policy.is_host_allowed(h, identity)]
+    if hosts and not denied:
+        return None
+    logger.warning(
+        "host denied by policy",
+        extra={
+            "tool": tool,
+            "target_id": target_id,
+            "denied": denied,
+            "client_id": identity.client_id if identity else "stdio",
+        },
+    )
+    return _err("forbidden", "The scan target is not permitted by policy")
+
+
 def _concurrency_error(
     gmp: Any, identity: ClientIdentity | None, tool: str
 ) -> dict[str, Any] | None:
@@ -624,7 +660,7 @@ async def create_target(name: str, hosts: str, port_list_id: str = "") -> dict[s
     if port_list_id and (err := _validate_uuid(port_list_id, "port_list_id")):
         return err
 
-    host_list = [h.strip() for h in hosts.split(",") if h.strip()]
+    host_list = _split_hosts(hosts)
     logger.info(
         "tool invoked",
         extra={
@@ -836,6 +872,8 @@ async def start_scan(
 
     def _check_and_start() -> tuple[str | None, str, dict[str, Any] | None]:
         with gmp_session() as gmp:
+            if host_err := _launch_host_error(gmp, identity, "start_scan", target_id):
+                return None, "", host_err
             if limit_err := _concurrency_error(gmp, identity, "start_scan"):
                 return None, "", limit_err
             task = gmp.create_task(
@@ -916,6 +954,9 @@ async def start_task(task_id: str) -> dict[str, Any]:
             task = gmp.get_task(task_id).find("task")
             if task is None:
                 return None, _err("not_found", f"Task {task_id} not found")
+            task_target_id = _elem_attr(task, "target", "id")
+            if host_err := _launch_host_error(gmp, identity, "start_task", task_target_id):
+                return None, host_err
             # Advisory only: GVM is authoritative and may still reject the start if
             # the status changes between this read and start_task.
             status = _elem_text(task, "status")

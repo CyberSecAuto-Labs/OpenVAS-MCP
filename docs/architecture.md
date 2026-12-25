@@ -83,7 +83,7 @@ If `MCP_API_KEYS` is not set, the middleware is not installed and all HTTP reque
 A `Policy` object is loaded from `MCP_POLICY_FILE` at startup and installed as a module-level singleton via `set_policy()`. Tool handlers call `get_policy()` to enforce:
 
 - **Tool-level allow/deny** — each client has an `allowed_tools` list (`["*"]` for all)
-- **CIDR target restriction** — `create_target` validates every host/CIDR in the request against the client's `allowed_cidrs`; non-CIDR entries are treated as fnmatch hostname patterns (e.g. `*.internal`, `db.prod`)
+- **CIDR target restriction** — `create_target` validates every host, range and CIDR in the request against the client's `allowed_cidrs`, and `start_scan` and `start_task` validate the hosts of the target they are about to scan; non-CIDR entries are treated as fnmatch hostname patterns (e.g. `*.internal`, `db.prod`)
 - **Concurrent scan limit** — `start_scan` and `start_task` count active tasks before starting one when `max_concurrent_scans > 0`; this count is GVM-global, not per-client — scans started outside of MCP (e.g. via the GVM UI) consume the same capacity
 
 Clients not listed in the policy fall back to the `default` block. If `MCP_POLICY_FILE` is unset, the default policy permits everything. If it is set but the file is missing, startup fails with an error.

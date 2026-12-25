@@ -61,7 +61,7 @@ When `MCP_POLICY_FILE` is set, the server loads a YAML policy on startup that co
 
 Capabilities:
 - **Tool allow/deny** — restrict which MCP tools a client can call
-- **CIDR target restriction** — limit which hosts a client can scan; non-CIDR entries are treated as fnmatch hostname patterns (e.g. `*.internal`)
+- **CIDR target restriction** — limit which hosts a client can scan, checked when a target is created and when a scan is started; non-CIDR entries are treated as fnmatch hostname patterns (e.g. `*.internal`)
 - **Concurrent scan limit** — cap the number of simultaneously running scans (counted GVM-globally)
 
 See [architecture.md](architecture.md) for the full auth and policy model.
