@@ -22,6 +22,8 @@ import pytest
 from openvas_mcp.server import (
     create_target,
     fetch_scan_results,
+    list_scan_configs,
+    list_scanners,
     list_targets,
     list_tasks,
     start_task,
@@ -54,6 +56,41 @@ class TestListTargets:
             assert "exclude_hosts" in target
             assert "host_count" in target
             assert target["host_count"] is None or isinstance(target["host_count"], int)
+
+
+# ---------------------------------------------------------------------------
+# list_scan_configs / list_scanners
+# ---------------------------------------------------------------------------
+
+
+class TestListScanConfigs:
+    async def test_returns_every_config_gvmd_counts(self, gvm):
+        result = await list_scan_configs()
+        assert isinstance(result, list), f"list_scan_configs returned error: {result}"
+        response = gvm.get_scan_configs(filter_string="rows=1")
+        assert len(result) == int(response.findtext("config_count/filtered"))
+
+    async def test_config_fields_are_populated(self):
+        result = await list_scan_configs()
+        assert isinstance(result, list), f"list_scan_configs returned error: {result}"
+        if not result:
+            pytest.skip("no scan configs on this GVM (feed not synced)")
+        for config in result:
+            assert config["id"]
+            assert config["name"]
+            assert isinstance(config["predefined"], bool)
+            assert isinstance(config["family_count"], int)
+            assert isinstance(config["nvt_count"], int)
+
+
+class TestListScanners:
+    async def test_lists_the_scanner_start_scan_defaults_to(self):
+        result = await list_scanners()
+        assert isinstance(result, list), f"list_scanners returned error: {result}"
+        by_id = {scanner["id"]: scanner for scanner in result}
+        default = by_id["08b69003-5fc2-4037-a479-93b440211c73"]
+        assert default["name"]
+        assert default["type_name"] == "openvas"
 
 
 # ---------------------------------------------------------------------------
