@@ -14,6 +14,30 @@ from .auth import ClientIdentity
 logger = logging.getLogger(__name__)
 
 
+def _parse_ip_range(
+    host: str,
+) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...] | None:
+    """Return the first and last address of a GVM host range, or None if it is not one.
+
+    GVM accepts a full form (10.0.0.1-10.0.0.50) and a short one that replaces only
+    the last part of the address (10.0.0.1-50, fd00::1-ff).
+    """
+    first, dash, last = (part.strip() for part in host.partition("-"))
+    if not dash:
+        return None
+    try:
+        start = ipaddress.ip_address(first)
+    except ValueError:
+        return None
+    separator = ":" if start.version == 6 else "."
+    if separator not in last:
+        last = first.rpartition(separator)[0] + separator + last
+    try:
+        return start, ipaddress.ip_address(last)
+    except ValueError:
+        return None
+
+
 @dataclass
 class ClientPolicy:
     """Per-client authorization policy."""
@@ -40,6 +64,10 @@ class Policy:
     def is_tool_allowed(self, tool: str, identity: ClientIdentity | None = None) -> bool:
         pol = self._get(identity)
         return "*" in pol.allowed_tools or tool in pol.allowed_tools
+
+    def restricts_hosts(self, identity: ClientIdentity | None = None) -> bool:
+        """Return True if the client may not scan every host."""
+        return "*" not in self._get(identity).allowed_cidrs
 
     def is_host_allowed(self, host: str, identity: ClientIdentity | None = None) -> bool:
         pol = self._get(identity)
@@ -78,6 +106,21 @@ class Policy:
             return False
         except ValueError:
             pass
+
+        # Try to parse as an address range. Both ends must fall in the same allowed
+        # network, which then contains everything between them.
+        if (ip_range := _parse_ip_range(host)) is not None:
+            start, end = ip_range
+            if start.version != end.version or int(start) > int(end):
+                return False
+            for entry in pol.allowed_cidrs:
+                try:
+                    allowed = ipaddress.ip_network(entry, strict=False)
+                except ValueError:
+                    continue
+                if start in allowed and end in allowed:
+                    return True
+            return False
 
         # Hostname — match against any non-CIDR entries in allowed_cidrs using
         # fnmatch so operators can write e.g. "*.internal" or "db.prod".

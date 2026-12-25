@@ -82,6 +82,34 @@ class TestPolicyHostAllowance:
         assert p.is_host_allowed("192.168.1.100", identity) is True
         assert p.is_host_allowed("172.16.0.1", identity) is False
 
+    @pytest.mark.parametrize(
+        ("host", "allowed"),
+        [
+            pytest.param("10.0.0.1-10.0.0.50", True, id="inside"),
+            pytest.param("10.0.0.1-50", True, id="short-form-inside"),
+            pytest.param("10.255.255.250-11.0.0.5", False, id="ends-outside"),
+            pytest.param("9.255.255.250-10.0.0.5", False, id="starts-outside"),
+            pytest.param("192.168.1.1-50", False, id="short-form-outside"),
+            pytest.param("9.0.0.1-11.0.0.1", False, id="surrounds-the-allowed-network"),
+            pytest.param("10.0.0.50-10.0.0.1", False, id="reversed"),
+            pytest.param("fd00::1-fd00::ff", True, id="ipv6-inside"),
+            pytest.param("fd00::1-ff", True, id="ipv6-short-form-inside"),
+            pytest.param("fe80::1-ff", False, id="ipv6-outside"),
+        ],
+    )
+    def test_ip_range_must_lie_inside_an_allowed_cidr(self, host, allowed):
+        pol = ClientPolicy(allowed_tools=["*"], allowed_cidrs=["10.0.0.0/8", "fd00::/64"])
+        assert Policy(default_policy=pol).is_host_allowed(host) is allowed
+
+    def test_ip_range_is_not_matched_as_a_hostname(self):
+        """The glob matches the text of a range that reaches far outside 10.0.0.*."""
+        pol = ClientPolicy(allowed_tools=["*"], allowed_cidrs=["10.0.0.*"])
+        assert Policy(default_policy=pol).is_host_allowed("10.0.0.1-192.168.1.1") is False
+
+    def test_hyphenated_hostname_still_matches_patterns(self):
+        pol = ClientPolicy(allowed_tools=["*"], allowed_cidrs=["scan-*.example.com"])
+        assert Policy(default_policy=pol).is_host_allowed("scan-01.example.com") is True
+
 
 class TestPolicyMaxConcurrentScans:
     def test_default_is_zero(self):

@@ -259,6 +259,43 @@ class TestListTasks:
 
 
 # ---------------------------------------------------------------------------
+# launch-time host policy
+# ---------------------------------------------------------------------------
+
+
+class TestLaunchHostPolicy:
+    """Calls the check directly: launching an allowed target would start a real scan."""
+
+    @pytest.mark.parametrize(
+        ("hosts", "allowed"),
+        [
+            ("10.254.254.1", True),
+            ("10.254.254.1,10.254.254.8/30", True),
+            ("10.254.254.1-10.254.254.5", True),
+            ("10.254.254.1-5", True),
+            ("10.254.254.1,192.0.2.1", False),
+            ("192.0.2.1-5", False),
+        ],
+    )
+    async def test_policy_understands_the_hosts_gvmd_returns(self, gvm, hosts, allowed):
+        from openvas_mcp.policy import ClientPolicy, Policy, get_policy, set_policy
+        from openvas_mcp.server import _launch_host_error
+
+        target = await create_target(name=_name(), hosts=hosts)
+        assert not target.get("error"), f"create_target returned error: {target}"
+        original = get_policy()
+        set_policy(
+            Policy(default_policy=ClientPolicy(allowed_tools=["*"], allowed_cidrs=["10.0.0.0/8"]))
+        )
+        try:
+            error = _launch_host_error(gvm, None, "start_scan", target["id"])
+        finally:
+            set_policy(original)
+            gvm.delete_target(target_id=target["id"])
+        assert (error is None) is allowed
+
+
+# ---------------------------------------------------------------------------
 # start_task
 # ---------------------------------------------------------------------------
 
