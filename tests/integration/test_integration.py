@@ -57,6 +57,27 @@ class TestListTargets:
             assert "host_count" in target
             assert target["host_count"] is None or isinstance(target["host_count"], int)
 
+    async def test_returns_every_target_past_the_default_page(self, gvm, monkeypatch):
+        """gvmd's default page holds 10 rows on a stock account, so 11 targets overflow it."""
+        from openvas_mcp import server
+
+        monkeypatch.setattr(server.cfg, "target_max_pages", 0)
+        created = []
+        try:
+            for _ in range(11):
+                target = await create_target(name=_name(), hosts="10.254.254.1")
+                assert not target.get("error"), f"create_target returned error: {target}"
+                created.append(target["id"])
+            result = await list_targets()
+            assert isinstance(result, list), f"list_targets returned error: {result}"
+            assert set(created) <= {t["id"] for t in result}
+        finally:
+            for target_id in created:
+                try:
+                    gvm.delete_target(target_id=target_id)
+                except Exception as exc:
+                    _log.warning("cleanup failed: could not delete target %r: %s", target_id, exc)
+
 
 # ---------------------------------------------------------------------------
 # list_scan_configs / list_scanners

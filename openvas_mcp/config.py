@@ -31,7 +31,7 @@ class Config:
     mcp_filter_validation: str
     scan_poll_timeout: int  # max seconds get_scan_status will poll before returning timeout error
     report_max_results: int  # max results returned by fetch_scan_results; 0 = unlimited
-    target_max_pages: int  # max get_targets pages list_tasks reads for host_count; 0 = unlimited
+    target_max_pages: int  # max get_targets pages read per tool call; 0 = unlimited
 
     @classmethod
     def from_env(cls) -> Config:
