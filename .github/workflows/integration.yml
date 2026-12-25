@@ -32,7 +32,19 @@ jobs:
         run: docker compose -f docker/openvas/compose.yaml -f docker/openvas/compose.ci.yml pull
 
       - name: Start Greenbone Community Edition stack
-        run: docker compose -f docker/openvas/compose.yaml -f docker/openvas/compose.ci.yml up -d --pull never
+        # Docker can fail to populate a new volume when several containers sharing
+        # it are created in parallel. Retry once, from clean volumes.
+        run: |
+          compose() {
+            docker compose -f docker/openvas/compose.yaml -f docker/openvas/compose.ci.yml "$@"
+          }
+          if ! compose up -d --pull never; then
+            echo "::warning::Stack failed to start; retrying once with clean volumes."
+            compose ps -a
+            compose logs --no-color --tail 50
+            compose down -v
+            compose up -d --pull never
+          fi
 
       - name: Wait for gvmd socket proxy
         # The socat proxy only accepts connections once gvmd's Unix socket exists.
@@ -53,12 +65,21 @@ jobs:
       - name: Set admin password
         # gvmd creates admin with a random password on first run; set a known one.
         # Retry until exit 0 — gvmd's socket appears before the DB is fully ready.
+        # Each attempt is bounded inside the container, so a hung gvmd command
+        # cannot use up the whole wait.
+        timeout-minutes: 7
         run: |
-          timeout 120 bash -c '
-            until docker compose -f docker/openvas/compose.yaml exec -T -u gvmd gvmd \
-              gvmd --user=admin --new-password=cipassword123 2>/dev/null; do
-              sleep 5
-            done'
+          deadline=$((SECONDS + 300))
+          until output=$(docker compose -f docker/openvas/compose.yaml exec -T -u gvmd gvmd \
+            timeout 60 gvmd --user=admin --new-password=cipassword123 2>&1); do
+            status=$?
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::gvmd did not accept the admin password within 5 minutes."
+              echo "Last attempt exited with ${status}: ${output}"
+              exit 1
+            fi
+            sleep 5
+          done
 
       - name: Verify GMP authentication
         run: |
@@ -86,6 +107,12 @@ jobs:
           name: coverage-integration
           path: .coverage
           include-hidden-files: true
+
+      - name: Show stack state and logs
+        if: failure()
+        run: |
+          docker compose -f docker/openvas/compose.yaml ps -a
+          docker compose -f docker/openvas/compose.yaml logs --no-color --timestamps --tail 200
 
       - name: Stop stack
         if: always()
