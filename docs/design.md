@@ -40,7 +40,7 @@ Authorization policy lives in a YAML file (`MCP_POLICY_FILE`) rather than code o
 
 The policy engine is deny-by-default at the per-client level: if a `clients` block exists and a client is not listed, they fall back to the `default` block. If no `default` block is defined, the built-in default permits everything — this keeps the server usable without a policy file for trusted deployments.
 
-CIDR enforcement happens at `create_target` time, where hosts are explicitly defined. It does not re-check hosts at `start_scan` or `start_task` time (which receive only a target or task UUID) — this is a known limitation documented below.
+CIDR rules are enforced when a target is created and again when a scan is launched. `start_scan` and `start_task` receive only a target or task UUID, so for a restricted client the server reads the target's hosts from GVM before starting. This covers targets created outside MCP or before the policy was tightened. If any host is not allowed, or the hosts cannot be read, nothing is started. The error does not name the denied hosts, since the caller may not know them; they are logged instead.
 
 ## Minimal runtime dependencies
 
@@ -52,7 +52,9 @@ CIDR enforcement happens at `create_target` time, where hosts are explicitly def
 
 ## Policy & authorization
 
-- **CIDR policy enforced at target creation only.** The `start_scan` tool takes a `target_id`, not a host list, and `start_task` takes only a task UUID. CIDR policy is not re-validated at scan time — a target created before a more restrictive policy was deployed can still be scanned, and an existing task can still be re-run. Enforce policy at `create_target` time and manage target lifecycle accordingly.
+- **The launch-time CIDR check is not atomic.** The target is read just before the scan starts, so a target edited in GVM between the two is not caught. Scans started by GVM itself or outside MCP are not checked.
+
+- **A range must fit inside one CIDR rule.** A target given as an address range (`10.0.0.1-10.0.0.50` or `10.0.0.1-50`) or a CIDR block is allowed only if a single `allowed_cidrs` entry contains all of it, even when two adjacent entries would cover it together.
 
 - **Hostnames not matched by CIDR rules.** When a client has explicit CIDR restrictions, hostname targets (e.g. `myhost.example.com`) are denied — they cannot be resolved to an IP at policy check time. Use IP addresses or CIDR ranges in targets when CIDR policy is active.
 
