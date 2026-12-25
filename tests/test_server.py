@@ -1388,6 +1388,117 @@ class TestCreateTargetCIDRPolicy:
         assert result["code"] == "forbidden"
         gmp_session_mock.create_target.assert_not_called()
 
+    async def test_newline_separated_hosts_are_checked_individually(self, gmp_session_mock):
+        """GVM splits hosts on newlines too, so one entry must not smuggle in another."""
+        original = get_policy()
+        set_policy(
+            Policy(default_policy=ClientPolicy(allowed_tools=["*"], allowed_cidrs=["*.internal"]))
+        )
+        try:
+            result = await create_target(name="t", hosts="192.168.1.1\nx.internal")
+        finally:
+            set_policy(original)
+        assert result["code"] == "forbidden"
+        gmp_session_mock.create_target.assert_not_called()
+
+
+def _launchable(gmp: MagicMock, hosts: str, task_target_id: str = _VALID_UUID2) -> None:
+    """Set up a GVM holding one idle task whose target covers `hosts`."""
+    gmp.get_target.return_value = _target_xml(tid=_VALID_UUID2, hosts=hosts)
+    gmp.get_task.return_value = _task_xml(status="Done", target_id=task_target_id)
+    gmp.create_task.return_value = ET.fromstring(f'<create_task_response id="{_VALID_UUID}"/>')
+    gmp.start_task.return_value = _start_task_xml()
+
+
+async def _launch(tool: str) -> dict:
+    if tool == "start_scan":
+        return await start_scan(name="scan", target_id=_VALID_UUID2)
+    return await start_task(task_id=_VALID_UUID)
+
+
+@pytest.mark.parametrize("tool", ["start_scan", "start_task"])
+class TestLaunchHostPolicy:
+    """allowed_cidrs is enforced when a scan is launched, not only at create_target."""
+
+    @pytest.mark.parametrize(
+        "hosts",
+        ["192.168.1.1", "10.0.0.1, 192.168.1.1", "10.0.0.1\n192.168.1.1", ""],
+        ids=["outside", "mixed", "newline-separated", "no-hosts"],
+    )
+    async def test_disallowed_target_is_not_scanned(
+        self, gmp_session_mock, cidr_restricted_policy, tool, hosts
+    ):
+        _launchable(gmp_session_mock, hosts)
+        result = await _launch(tool)
+        assert result["code"] == "forbidden"
+        gmp_session_mock.create_task.assert_not_called()
+        gmp_session_mock.start_task.assert_not_called()
+
+    async def test_allowed_target_is_scanned(self, gmp_session_mock, cidr_restricted_policy, tool):
+        _launchable(gmp_session_mock, "10.0.0.1, 10.1.0.0/16, 10.2.0.1-50")
+        result = await _launch(tool)
+        assert result["status"] == "started"
+        gmp_session_mock.get_target.assert_called_once_with(_VALID_UUID2)
+
+    async def test_error_does_not_reveal_the_hosts(
+        self, gmp_session_mock, cidr_restricted_policy, caplog, tool
+    ):
+        """The caller supplied only a UUID; the denied hosts go to the log instead."""
+        _launchable(gmp_session_mock, "192.168.1.1")
+        with caplog.at_level("WARNING", logger="openvas_mcp.server"):
+            result = await _launch(tool)
+        assert result["code"] == "forbidden"
+        assert "192.168.1.1" not in result["message"]
+        denied = [r for r in caplog.records if r.getMessage() == "host denied by policy"]
+        assert [r.denied for r in denied] == [["192.168.1.1"]]
+
+    async def test_unreadable_target_is_not_scanned(
+        self, gmp_session_mock, cidr_restricted_policy, tool
+    ):
+        from gvm.errors import GvmResponseError
+
+        _launchable(gmp_session_mock, "10.0.0.1")
+        gmp_session_mock.get_target.side_effect = GvmResponseError("404", "not found")
+        result = await _launch(tool)
+        assert result["error"] is True
+        gmp_session_mock.create_task.assert_not_called()
+        gmp_session_mock.start_task.assert_not_called()
+
+    async def test_unrestricted_client_needs_no_target_lookup(self, gmp_session_mock, tool):
+        _launchable(gmp_session_mock, "192.168.1.1")
+        result = await _launch(tool)
+        assert result["status"] == "started"
+        gmp_session_mock.get_target.assert_not_called()
+
+    async def test_forbidden_is_reported_before_the_scan_limit(self, gmp_session_mock, tool):
+        """rate_limited invites a retry that could never succeed."""
+        original = get_policy()
+        set_policy(
+            Policy(
+                default_policy=ClientPolicy(
+                    allowed_tools=["*"], allowed_cidrs=["10.0.0.0/8"], max_concurrent_scans=1
+                )
+            )
+        )
+        _launchable(gmp_session_mock, "192.168.1.1")
+        gmp_session_mock.get_tasks.return_value = _task_xml(status="Running")
+        try:
+            result = await _launch(tool)
+        finally:
+            set_policy(original)
+        assert result["code"] == "forbidden"
+
+
+class TestStartTaskWithoutTarget:
+    async def test_restricted_client_cannot_start_a_task_with_no_target(
+        self, gmp_session_mock, cidr_restricted_policy
+    ):
+        """Container tasks carry an empty target id, so their hosts cannot be checked."""
+        _launchable(gmp_session_mock, "10.0.0.1", task_target_id="")
+        result = await start_task(task_id=_VALID_UUID)
+        assert result["code"] == "forbidden"
+        gmp_session_mock.start_task.assert_not_called()
+
 
 class TestStartScanConcurrentLimit:
     async def test_rate_limited_when_limit_reached(self, gmp_session_mock):
