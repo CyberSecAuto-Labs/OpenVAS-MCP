@@ -144,6 +144,8 @@ See [docs/configuration.md](docs/configuration.md) for the full reference, inclu
 | `list_targets` | Return all scan targets, with host counts |
 | `create_target` | Create a target with specified hosts/CIDRs |
 | `list_tasks` | Return scan tasks with severity, last-report and target info, optionally narrowed with a GMP filter term |
+| `list_scan_configs` | Return available scan configurations, for `start_scan`'s `scan_config_id` |
+| `list_scanners` | Return available scanners, for `start_scan`'s `scanner_id` |
 | `start_scan` | Create and start a scan against a target |
 | `start_task` | Re-run an existing scan task by UUID |
 | `get_scan_status` | Poll status and progress of a running scan |
