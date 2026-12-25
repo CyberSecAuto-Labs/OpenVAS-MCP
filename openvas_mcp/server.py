@@ -7,6 +7,7 @@ import datetime
 import logging
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from typing import Any
 
 from gvm.errors import GvmError, GvmResponseError, GvmServerError
@@ -32,6 +33,8 @@ KNOWN_TOOLS: frozenset[str] = frozenset(
         "start_task",
         "get_scan_status",
         "fetch_scan_results",
+        "list_scan_configs",
+        "list_scanners",
         "list_targets",
         "list_tasks",
     }
@@ -174,7 +177,7 @@ def _task_to_dict(task: ET.Element, host_count: int | None = None) -> dict[str, 
 
     severity and last_report_date come from the task's last report — gvmd sends no
     task-level severity. host_count is supplied by the caller from the task's target
-    (see _target_host_counts); None anywhere means "unresolved", never zero.
+    (see _fetch_target_host_counts); None anywhere means "unresolved", never zero.
     """
     last_report_elem = task.find("last_report/report")
     target_elem = task.find("target")
@@ -208,13 +211,41 @@ def _target_to_dict(target: ET.Element) -> dict[str, Any]:
     }
 
 
-def _target_host_counts(response: ET.Element) -> dict[str, int | None]:
-    """Map target UUID to its host count, for joining onto tasks."""
-    return {t.get("id", ""): _elem_int(t, "max_hosts") for t in response.findall("target")}
+def _scan_config_to_dict(config: ET.Element) -> dict[str, Any]:
+    """Flatten a GMP <config> element. None means gvmd did not report the value."""
+    predefined = _elem_int(config, "predefined")
+    return {
+        "id": config.get("id", ""),
+        "name": _elem_text(config, "name"),
+        "comment": _elem_text(config, "comment"),
+        "predefined": None if predefined is None else predefined != 0,
+        "family_count": _elem_int(config, "family_count"),
+        "nvt_count": _elem_int(config, "nvt_count"),
+    }
 
 
-def _fetch_target_host_counts(gmp: Any, needed: set[str] | None = None) -> dict[str, int | None]:
-    """Map target UUIDs to host counts, paging past gvmd's row cap.
+# GMP scanner type codes. Type 1 (OSP) was removed from GMP.
+_SCANNER_TYPE_NAMES = {2: "openvas", 3: "cve", 5: "greenbone_sensor", 6: "openvasd"}
+
+
+def _scanner_to_dict(scanner: ET.Element) -> dict[str, Any]:
+    """Flatten a GMP <scanner> element.
+
+    The scanner's host, port and credential are left out: they describe GVM's own
+    infrastructure (the host may be a socket path) and start_scan does not need them.
+    """
+    scanner_type = _elem_int(scanner, "type")
+    return {
+        "id": scanner.get("id", ""),
+        "name": _elem_text(scanner, "name"),
+        "comment": _elem_text(scanner, "comment"),
+        "type": scanner_type,
+        "type_name": "" if scanner_type is None else _SCANNER_TYPE_NAMES.get(scanner_type, ""),
+    }
+
+
+def _fetch_targets(gmp: Any, needed: set[str] | None = None) -> dict[str, ET.Element]:
+    """Map target UUIDs to <target> elements, paging past gvmd's row cap.
 
     gvmd clamps rows=-1 to the account's Max Rows Per Page (1000 by default), so
     pages are requested until <target_count><filtered> is reached. The loop never
@@ -225,12 +256,12 @@ def _fetch_target_host_counts(gmp: Any, needed: set[str] | None = None) -> dict[
     With `needed`, paging stops as soon as every UUID in it has been seen; None
     asks for every target. Either way at most cfg.target_max_pages pages are read
     (0 = no limit), so a large estate costs a bounded number of GMP calls; a
-    target past the cap is simply absent, which callers report as host_count
-    null. A caller that must see every target has to set the cap to 0.
+    target past the cap is simply absent, and a warning is logged. A caller that
+    must see every target has to set the cap to 0.
     """
-    counts: dict[str, int | None] = {}
+    targets: dict[str, ET.Element] = {}
     if needed is not None and not needed:
-        return counts
+        return targets
     cap = cfg.target_max_pages
     first = 1
     pages = 0
@@ -238,22 +269,27 @@ def _fetch_target_host_counts(gmp: Any, needed: set[str] | None = None) -> dict[
         response = gmp.get_targets(filter_string=f"rows=-1 first={first}")
         pages += 1
         page = response.findall("target")
-        counts.update(_target_host_counts(response))
+        targets.update((t.get("id", ""), t) for t in page)
         total = _elem_int(response, "target_count/filtered")
         start = _elem_attr(response, "targets", "start")
         if not page or total is None or start not in ("", str(first)):
-            return counts
+            return targets
         first += len(page)
         if first > total:
-            return counts
-        if needed is not None and needed <= counts.keys():
-            return counts
+            return targets
+        if needed is not None and needed <= targets.keys():
+            return targets
         if cap > 0 and pages >= cap:
-            extra: dict[str, Any] = {"cap": cap, "resolved": len(counts), "total": total}
+            extra: dict[str, Any] = {"cap": cap, "resolved": len(targets), "total": total}
             if needed is not None:
-                extra["unresolved"] = len(needed - counts.keys())
+                extra["unresolved"] = len(needed - targets.keys())
             logger.warning("target paging capped", extra=extra)
-            return counts
+            return targets
+
+
+def _fetch_target_host_counts(gmp: Any, needed: set[str] | None = None) -> dict[str, int | None]:
+    """Map target UUIDs to host counts, for joining onto tasks. See _fetch_targets."""
+    return {tid: _elem_int(t, "max_hosts") for tid, t in _fetch_targets(gmp, needed).items()}
 
 
 def _err(code: str, message: str) -> dict[str, Any]:
@@ -459,10 +495,10 @@ async def list_targets() -> list[dict[str, Any]] | dict[str, Any]:
 
     def _call():
         with gmp_session() as gmp:
-            return gmp.get_targets()
+            return _fetch_targets(gmp)
 
     try:
-        response = await asyncio.to_thread(_call)
+        targets = await asyncio.to_thread(_call)
     except GvmResponseError as e:
         logger.error("GMP response error", extra={"tool": "list_targets", "error": str(e)})
         return _err("gvm_response_error", str(e))
@@ -475,7 +511,7 @@ async def list_targets() -> list[dict[str, Any]] | dict[str, Any]:
     except OSError as e:
         logger.error("connection error", extra={"tool": "list_targets", "error": str(e)})
         return _err("connection_error", _sanitize_os_error(e))
-    result = [_target_to_dict(t) for t in response.findall("target")]
+    result = [_target_to_dict(t) for t in targets.values()]
     logger.info(
         "tool completed",
         extra={
@@ -486,6 +522,80 @@ async def list_targets() -> list[dict[str, Any]] | dict[str, Any]:
         },
     )
     return result
+
+
+async def _list_resources(
+    tool: str,
+    fetch: Callable[[Any], ET.Element],
+    tag: str,
+    to_dict: Callable[[ET.Element], dict[str, Any]],
+) -> list[dict[str, Any]] | dict[str, Any]:
+    """Authorize, fetch and normalize a read-only GMP listing that takes no parameters."""
+    identity = get_current_client()
+    client_id = identity.client_id if identity else "stdio"
+    if not get_policy().is_tool_allowed(tool, identity):
+        logger.warning("operation denied", extra={"tool": tool, "client_id": client_id})
+        return _err("forbidden", "Operation not permitted")
+    logger.info("tool invoked", extra={"tool": tool, "client_id": client_id})
+
+    def _call() -> ET.Element:
+        with gmp_session() as gmp:
+            return fetch(gmp)
+
+    try:
+        response = await asyncio.to_thread(_call)
+    except GvmResponseError as e:
+        logger.error("GMP response error", extra={"tool": tool, "error": str(e)})
+        return _err("gvm_response_error", str(e))
+    except GvmServerError as e:
+        logger.error("GMP server error", extra={"tool": tool, "error": str(e)})
+        return _err("gvm_server_error", str(e))
+    except GvmError as e:
+        logger.error("GMP error", extra={"tool": tool, "error": str(e)})
+        return _err("gvm_error", str(e))
+    except OSError as e:
+        logger.error("connection error", extra={"tool": tool, "error": str(e)})
+        return _err("connection_error", _sanitize_os_error(e))
+    result = [to_dict(elem) for elem in response.findall(tag)]
+    logger.info(
+        "tool completed",
+        extra={"tool": tool, "status": "ok", "count": len(result), "client_id": client_id},
+    )
+    return result
+
+
+@mcp.tool()
+async def list_scan_configs() -> list[dict[str, Any]] | dict[str, Any]:
+    """Return the scan configurations available on this GVM.
+
+    Pass an id as scan_config_id to start_scan. An empty list usually means GVM has
+    not finished syncing its feed; start_scan cannot work until a config exists.
+    A null predefined, family_count or nvt_count means GVM did not report it.
+    """
+    # rows=-1: without it gvmd returns only its short default page.
+    return await _list_resources(
+        "list_scan_configs",
+        lambda gmp: gmp.get_scan_configs(filter_string="rows=-1"),
+        "config",
+        _scan_config_to_dict,
+    )
+
+
+@mcp.tool()
+async def list_scanners() -> list[dict[str, Any]] | dict[str, Any]:
+    """Return the scanners available on this GVM.
+
+    Pass an id as scanner_id to start_scan. type is GVM's numeric scanner type and
+    type_name its label: openvas, cve, greenbone_sensor or openvasd, or empty if the
+    type is not recognised.
+    """
+    # rows=-1: without it gvmd returns only its short default page.
+    return await _list_resources(
+        "list_scanners",
+        lambda gmp: gmp.get_scanners(filter_string="rows=-1"),
+        "scanner",
+        _scanner_to_dict,
+    )
 
 
 @mcp.tool()
@@ -692,8 +802,10 @@ async def start_scan(
     Args:
         name: Name for the new scan task.
         target_id: UUID of the target to scan.
-        scanner_id: UUID of the scanner to use. Defaults to OpenVAS default scanner.
-        scan_config_id: UUID of the scan config. Defaults to "Full and fast".
+        scanner_id: UUID of the scanner to use, from list_scanners. Defaults to OpenVAS
+            default scanner.
+        scan_config_id: UUID of the scan config, from list_scan_configs. Defaults to
+            "Full and fast".
     """
     identity = get_current_client()
     if not get_policy().is_tool_allowed("start_scan", identity):

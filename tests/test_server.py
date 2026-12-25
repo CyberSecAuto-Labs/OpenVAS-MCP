@@ -11,11 +11,15 @@ import pytest
 
 from openvas_mcp.policy import ClientPolicy, Policy, get_policy, set_policy
 from openvas_mcp.server import (
+    KNOWN_TOOLS,
     create_target,
     fetch_scan_results,
     get_scan_status,
+    list_scan_configs,
+    list_scanners,
     list_targets,
     list_tasks,
+    mcp,
     start_scan,
     start_task,
 )
@@ -177,6 +181,190 @@ class TestListTargets:
     async def test_missing_max_hosts_gives_null_host_count(self, gmp_session_mock):
         gmp_session_mock.get_targets.return_value = _target_xml(max_hosts="unknown")
         assert (await list_targets())[0]["host_count"] is None
+
+    async def test_returns_targets_from_every_page(self, gmp_session_mock):
+        """gvmd answers an unfiltered request with one short page and drops the rest."""
+        pages = {
+            "rows=-1 first=1": _targets_page_xml([(_VALID_UUID, "1"), (_VALID_UUID2, "2")], 1, 3),
+            "rows=-1 first=3": _targets_page_xml([(_VALID_UUID3, "3")], 3, 3),
+        }
+        gmp_session_mock.get_targets.side_effect = lambda filter_string="": pages.get(
+            filter_string, _targets_page_xml([(_VALID_UUID, "1")], 1, 3)
+        )
+        assert [t["id"] for t in await list_targets()] == [_VALID_UUID, _VALID_UUID2, _VALID_UUID3]
+
+    async def test_paging_stops_at_the_page_cap(self, gmp_session_mock, monkeypatch):
+        monkeypatch.setattr("openvas_mcp.server.cfg.target_max_pages", 1)
+        gmp_session_mock.get_targets.side_effect = lambda filter_string="": _targets_page_xml(
+            [(_VALID_UUID, "1")], 1, 3
+        )
+        assert [t["id"] for t in await list_targets()] == [_VALID_UUID]
+        gmp_session_mock.get_targets.assert_called_once_with(filter_string="rows=-1 first=1")
+
+
+# ---------------------------------------------------------------------------
+# list_scan_configs / list_scanners
+# ---------------------------------------------------------------------------
+
+_SCAN_CONFIGS_XML = f"""
+<get_configs_response status="200" status_text="OK">
+    <config id="{_VALID_UUID}">
+        <name>Full and fast</name>
+        <comment>Most NVTs</comment>
+        <predefined>1</predefined>
+        <family_count>63<growing>1</growing></family_count>
+        <nvt_count>98000<growing>1</growing></nvt_count>
+        <usage_type>scan</usage_type>
+    </config>
+    <config id="{_VALID_UUID2}">
+        <name>Custom web</name>
+        <comment/>
+        <predefined>0</predefined>
+        <family_count>2<growing>0</growing></family_count>
+        <nvt_count>150<growing>0</growing></nvt_count>
+        <usage_type>scan</usage_type>
+    </config>
+</get_configs_response>
+"""
+
+_SCANNERS_XML = f"""
+<get_scanners_response status="200" status_text="OK">
+    <scanner id="{_VALID_UUID}">
+        <name>OpenVAS Default</name>
+        <comment/>
+        <host>/run/ospd/ospd-openvas.sock</host>
+        <port>0</port>
+        <type>2</type>
+        <ca_pub/>
+        <credential id=""><name/></credential>
+    </scanner>
+    <scanner id="{_VALID_UUID2}">
+        <name>CVE</name>
+        <comment>Matches known hosts</comment>
+        <host/>
+        <port>0</port>
+        <type>3</type>
+        <ca_pub/>
+        <credential id=""><name/></credential>
+    </scanner>
+</get_scanners_response>
+"""
+
+
+def _gvm_failures() -> list:
+    from gvm.errors import GvmError, GvmResponseError, GvmServerError
+
+    return [
+        pytest.param(GvmResponseError("400", "bad request"), "gvm_response_error", id="response"),
+        pytest.param(GvmServerError("500", "internal error"), "gvm_server_error", id="server"),
+        pytest.param(GvmError("boom"), "gvm_error", id="gvm"),
+        pytest.param(OSError("refused"), "connection_error", id="connection"),
+    ]
+
+
+class TestListScanConfigs:
+    async def test_returns_normalized_configs(self, gmp_session_mock):
+        gmp_session_mock.get_scan_configs.return_value = ET.fromstring(_SCAN_CONFIGS_XML)
+        assert await list_scan_configs() == [
+            {
+                "id": _VALID_UUID,
+                "name": "Full and fast",
+                "comment": "Most NVTs",
+                "predefined": True,
+                "family_count": 63,
+                "nvt_count": 98000,
+            },
+            {
+                "id": _VALID_UUID2,
+                "name": "Custom web",
+                "comment": "",
+                "predefined": False,
+                "family_count": 2,
+                "nvt_count": 150,
+            },
+        ]
+
+    async def test_missing_values_are_null_not_zero_or_false(self, gmp_session_mock):
+        gmp_session_mock.get_scan_configs.return_value = ET.fromstring(
+            f'<get_configs_response><config id="{_VALID_UUID}"><name>c</name></config>'
+            "</get_configs_response>"
+        )
+        row = (await list_scan_configs())[0]
+        assert row["predefined"] is None
+        assert row["family_count"] is None
+        assert row["nvt_count"] is None
+
+    async def test_requests_more_than_the_default_page(self, gmp_session_mock):
+        """Without rows=-1 gvmd returns one short default page and drops the rest."""
+        gmp_session_mock.get_scan_configs.return_value = ET.fromstring("<get_configs_response/>")
+        assert await list_scan_configs() == []
+        gmp_session_mock.get_scan_configs.assert_called_once_with(filter_string="rows=-1")
+
+    @pytest.mark.parametrize(("failure", "code"), _gvm_failures())
+    async def test_failure_returns_error_dict(self, gmp_session_mock, failure, code):
+        gmp_session_mock.get_scan_configs.side_effect = failure
+        result = await list_scan_configs()
+        assert result["error"] is True
+        assert result["code"] == code
+
+
+class TestListScanners:
+    async def test_returns_normalized_scanners_without_connection_details(self, gmp_session_mock):
+        """Exact match: the scanner's host (here a socket path) must not be exposed."""
+        gmp_session_mock.get_scanners.return_value = ET.fromstring(_SCANNERS_XML)
+        assert await list_scanners() == [
+            {
+                "id": _VALID_UUID,
+                "name": "OpenVAS Default",
+                "comment": "",
+                "type": 2,
+                "type_name": "openvas",
+            },
+            {
+                "id": _VALID_UUID2,
+                "name": "CVE",
+                "comment": "Matches known hosts",
+                "type": 3,
+                "type_name": "cve",
+            },
+        ]
+
+    @pytest.mark.parametrize(
+        ("raw_type", "expected_type"), [("99", 99), ("", None)], ids=["unknown", "missing"]
+    )
+    async def test_unrecognised_type_has_empty_name(
+        self, gmp_session_mock, raw_type, expected_type
+    ):
+        gmp_session_mock.get_scanners.return_value = ET.fromstring(
+            f'<get_scanners_response><scanner id="{_VALID_UUID}"><name>s</name>'
+            f"<type>{raw_type}</type></scanner></get_scanners_response>"
+        )
+        row = (await list_scanners())[0]
+        assert row["type"] == expected_type
+        assert row["type_name"] == ""
+
+    async def test_requests_more_than_the_default_page(self, gmp_session_mock):
+        """Without rows=-1 gvmd returns one short default page and drops the rest."""
+        gmp_session_mock.get_scanners.return_value = ET.fromstring("<get_scanners_response/>")
+        assert await list_scanners() == []
+        gmp_session_mock.get_scanners.assert_called_once_with(filter_string="rows=-1")
+
+    @pytest.mark.parametrize(("failure", "code"), _gvm_failures())
+    async def test_failure_returns_error_dict(self, gmp_session_mock, failure, code):
+        gmp_session_mock.get_scanners.side_effect = failure
+        result = await list_scanners()
+        assert result["error"] is True
+        assert result["code"] == code
+
+
+class TestToolRegistration:
+    async def test_new_tools_are_exposed_to_clients(self):
+        names = {tool.name for tool in await mcp.list_tools()}
+        assert {"list_scan_configs", "list_scanners"} <= names
+
+    async def test_policy_recognises_every_exposed_tool(self):
+        """A tool missing from KNOWN_TOOLS makes a valid policy entry log as unknown."""
+        assert {tool.name for tool in await mcp.list_tools()} == KNOWN_TOOLS
 
 
 # ---------------------------------------------------------------------------
@@ -1131,6 +1319,18 @@ class TestToolAuthzEnforcement:
         assert result["error"] is True
         assert result["code"] == "forbidden"
         gmp_session_mock.get_targets.assert_not_called()
+
+    async def test_list_scan_configs_denied(self, gmp_session_mock, deny_all_policy):
+        result = await list_scan_configs()
+        assert result["error"] is True
+        assert result["code"] == "forbidden"
+        gmp_session_mock.get_scan_configs.assert_not_called()
+
+    async def test_list_scanners_denied(self, gmp_session_mock, deny_all_policy):
+        result = await list_scanners()
+        assert result["error"] is True
+        assert result["code"] == "forbidden"
+        gmp_session_mock.get_scanners.assert_not_called()
 
     async def test_list_tasks_denied(self, gmp_session_mock, deny_all_policy):
         result = await list_tasks()
