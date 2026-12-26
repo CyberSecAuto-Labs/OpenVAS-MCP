@@ -1137,6 +1137,13 @@ class TestGetScanStatus:
         assert result["status"] == "Done"
         ctx.report_progress.assert_called_once_with(100, 100)
 
+    @pytest.mark.parametrize("status", ["Done", "Stopped", "Error", "Interrupted"])
+    async def test_finished_scan_is_not_polled_again(self, gmp_session_mock, status):
+        gmp_session_mock.get_task.return_value = _task_xml(status=status)
+        with patch("asyncio.sleep", side_effect=AssertionError("polled again")):
+            result = await get_scan_status(_VALID_UUID, _make_ctx())
+        assert result["status"] == status
+
     async def test_polls_until_terminal(self, gmp_session_mock):
         ctx = _make_ctx()
         running = ET.fromstring(f"""
