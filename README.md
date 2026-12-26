@@ -148,6 +148,7 @@ See [docs/configuration.md](docs/configuration.md) for the full reference, inclu
 | `list_scanners` | Return available scanners, for `start_scan`'s `scanner_id` |
 | `start_scan` | Create and start a scan against a target |
 | `start_task` | Re-run an existing scan task by UUID |
+| `stop_scan` | Stop a running or queued scan, keeping the results found so far |
 | `get_scan_status` | Poll status and progress of a running scan |
 | `fetch_scan_results` | Retrieve findings, optionally filtered by minimum severity |
 
