@@ -46,25 +46,29 @@ jobs:
             compose up -d --pull never
           fi
 
-      - name: Wait for gvmd socket proxy
-        # The socat proxy only accepts connections once gvmd's Unix socket exists.
+      - name: Wait for gvmd
+        # Wait for a GMP reply, not just a connection: the socat proxy accepts
+        # connections before gvmd is up. No gvmd command may run until then. On an
+        # empty database it races the container's start script to create the tables,
+        # which can leave GVM without an admin user.
         run: |
-          echo "Waiting for gvmd TCP proxy (up to 10 min)..."
+          echo "Waiting for gvmd to answer GMP (up to 10 min)..."
           timeout 600 bash -c '
             until python -c "
           import sys, socket
           try:
-              s = socket.create_connection((\"127.0.0.1\", 9393), timeout=5)
-              s.close(); sys.exit(0)
-          except Exception:
+              with socket.create_connection((\"127.0.0.1\", 9393), timeout=5) as s:
+                  s.sendall(b\"<get_version/>\")
+                  sys.exit(b\"get_version_response\" not in s.recv(4096))
+          except OSError:
               sys.exit(1)
-          " 2>/dev/null; do printf "."; sleep 10; done'
+          " 2>/dev/null; do printf "."; sleep 5; done'
           echo ""
-          echo "gvmd socket proxy ready."
+          echo "gvmd is ready."
 
       - name: Set admin password
         # gvmd creates admin with a random password on first run; set a known one.
-        # Retry until exit 0 — gvmd's socket appears before the DB is fully ready.
+        # Retry until exit 0, in case gvmd is briefly busy.
         # Each attempt is bounded inside the container, so a hung gvmd command
         # cannot use up the whole wait.
         timeout-minutes: 7
