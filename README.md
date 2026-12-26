@@ -149,6 +149,7 @@ See [docs/configuration.md](docs/configuration.md) for the full reference, inclu
 | `start_scan` | Create and start a scan against a target |
 | `start_task` | Re-run an existing scan task by UUID |
 | `stop_scan` | Stop a running or queued scan, keeping the results found so far |
+| `resume_scan` | Resume a stopped or interrupted scan, skipping the hosts already finished |
 | `get_scan_status` | Poll status and progress of a running scan |
 | `fetch_scan_results` | Retrieve findings, optionally filtered by minimum severity |
 
