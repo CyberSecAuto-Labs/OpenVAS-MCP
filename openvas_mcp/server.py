@@ -1113,7 +1113,7 @@ async def get_scan_status(task_id: str, ctx: Context) -> dict[str, Any]:
     if err := _validate_uuid(task_id, "task_id"):
         return err
 
-    TERMINAL_STATES = {"Done", "Stopped", "Error"}
+    TERMINAL_STATES = {"Done", "Stopped", "Interrupted", "Error"}
     POLL_INTERVAL = 10  # seconds
 
     deadline = asyncio.get_running_loop().time() + cfg.scan_poll_timeout
