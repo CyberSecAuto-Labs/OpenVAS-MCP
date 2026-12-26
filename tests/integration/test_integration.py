@@ -22,6 +22,7 @@ import pytest
 from openvas_mcp.server import (
     create_target,
     fetch_scan_results,
+    get_system_info,
     list_scan_configs,
     list_scanners,
     list_targets,
@@ -114,6 +115,26 @@ class TestListScanners:
         default = by_id["08b69003-5fc2-4037-a479-93b440211c73"]
         assert default["name"]
         assert default["type_name"] == "openvas"
+
+
+# ---------------------------------------------------------------------------
+# get_system_info
+# ---------------------------------------------------------------------------
+
+
+class TestGetSystemInfo:
+    async def test_reports_version_and_feeds(self):
+        result = await get_system_info()
+        assert not result.get("error"), f"get_system_info returned error: {result}"
+        assert result["gmp_version"].startswith("22.")
+        assert isinstance(result["feed_owner_set"], bool)
+        assert isinstance(result["feed_resources_access"], bool)
+        # gvmd always lists the NVT feed, even when it cannot reach the scanner. It
+        # leaves out the other feeds when their files are missing.
+        feeds = {feed["type"]: feed for feed in result["feeds"]}
+        assert "NVT" in feeds
+        for feed in feeds.values():
+            assert feed["version"] or feed["status_error"]
 
 
 # ---------------------------------------------------------------------------

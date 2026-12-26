@@ -8,7 +8,7 @@ import logging
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypeVar
 
 from gvm.errors import GvmError, GvmResponseError, GvmServerError
 from mcp.server.mcpserver import Context, MCPServer
@@ -22,6 +22,8 @@ from .policy import get_policy
 
 logger = logging.getLogger(__name__)
 
+_T = TypeVar("_T")
+
 # MCPServer takes no host/port: the bind address belongs to the transport, and
 # is passed to sse_app()/streamable_http_app() and uvicorn in __main__.py.
 mcp = MCPServer("openvas")
@@ -34,6 +36,7 @@ KNOWN_TOOLS: frozenset[str] = frozenset(
         "stop_scan",
         "resume_scan",
         "get_scan_status",
+        "get_system_info",
         "fetch_scan_results",
         "list_scan_configs",
         "list_scanners",
@@ -255,6 +258,23 @@ def _scanner_to_dict(scanner: ET.Element) -> dict[str, Any]:
         "comment": _elem_text(scanner, "comment"),
         "type": scanner_type,
         "type_name": "" if scanner_type is None else _SCANNER_TYPE_NAMES.get(scanner_type, ""),
+    }
+
+
+def _elem_flag(elem: ET.Element, tag: str) -> bool | None:
+    """Return a child element's 0/1 text as a bool, or None if absent or unparseable."""
+    value = _elem_int(elem, tag)
+    return None if value is None else value != 0
+
+
+def _feed_to_dict(feed: ET.Element) -> dict[str, Any]:
+    """Flatten a GMP <feed> element."""
+    return {
+        "type": _elem_text(feed, "type"),
+        "name": _elem_text(feed, "name"),
+        "version": _elem_text(feed, "version"),
+        "syncing": feed.find("currently_syncing") is not None,
+        "status_error": _elem_text(feed.find("sync_not_available"), "error"),
     }
 
 
@@ -574,13 +594,8 @@ async def list_targets() -> list[dict[str, Any]] | dict[str, Any]:
     return result
 
 
-async def _list_resources(
-    tool: str,
-    fetch: Callable[[Any], ET.Element],
-    tag: str,
-    to_dict: Callable[[ET.Element], dict[str, Any]],
-) -> list[dict[str, Any]] | dict[str, Any]:
-    """Authorize, fetch and normalize a read-only GMP listing that takes no parameters."""
+async def _read_gvm(tool: str, fetch: Callable[[Any], _T]) -> _T | dict[str, Any]:
+    """Authorize and run a read-only GMP fetch that takes no parameters from the client."""
     identity = get_current_client()
     client_id = identity.client_id if identity else "stdio"
     if not get_policy().is_tool_allowed(tool, identity):
@@ -588,12 +603,12 @@ async def _list_resources(
         return _err("forbidden", "Operation not permitted")
     logger.info("tool invoked", extra={"tool": tool, "client_id": client_id})
 
-    def _call() -> ET.Element:
+    def _call() -> _T:
         with gmp_session() as gmp:
             return fetch(gmp)
 
     try:
-        response = await asyncio.to_thread(_call)
+        result = await asyncio.to_thread(_call)
     except GvmResponseError as e:
         logger.error("GMP response error", extra={"tool": tool, "error": str(e)})
         return _err("gvm_response_error", str(e))
@@ -606,12 +621,21 @@ async def _list_resources(
     except OSError as e:
         logger.error("connection error", extra={"tool": tool, "error": str(e)})
         return _err("connection_error", _sanitize_os_error(e))
-    result = [to_dict(elem) for elem in response.findall(tag)]
-    logger.info(
-        "tool completed",
-        extra={"tool": tool, "status": "ok", "count": len(result), "client_id": client_id},
-    )
+    extra: dict[str, Any] = {"tool": tool, "status": "ok", "client_id": client_id}
+    if isinstance(result, list):
+        extra["count"] = len(result)
+    logger.info("tool completed", extra=extra)
     return result
+
+
+async def _list_resources(
+    tool: str,
+    fetch: Callable[[Any], ET.Element],
+    tag: str,
+    to_dict: Callable[[ET.Element], dict[str, Any]],
+) -> list[dict[str, Any]] | dict[str, Any]:
+    """Authorize, fetch and normalize a read-only GMP listing that takes no parameters."""
+    return await _read_gvm(tool, lambda gmp: [to_dict(elem) for elem in fetch(gmp).findall(tag)])
 
 
 @mcp.tool()
@@ -646,6 +670,34 @@ async def list_scanners() -> list[dict[str, Any]] | dict[str, Any]:
         "scanner",
         _scanner_to_dict,
     )
+
+
+@mcp.tool()
+async def get_system_info() -> dict[str, Any]:
+    """Return the GMP protocol version and the status of GVM's feeds.
+
+    Use it to find out why scan configs are missing or a scan cannot start.
+    gmp_version is the protocol version, not gvmd's own version, which GMP does not
+    report. feed_resources_access is false when this server's GVM account cannot see
+    the scan configs that come from the feed. A null flag means GVM did not report it.
+
+    In feeds, type is NVT, SCAP, CERT or GVMD_DATA; a type is absent when GVM cannot
+    read that feed. syncing is true while a feed update runs. status_error says why GVM
+    could not get the feed's status, for example because the scanner is still starting.
+    version is the feed release GVM has; its data may still be loading.
+    """
+
+    def _fetch(gmp: Any) -> dict[str, Any]:
+        version = gmp.get_version()
+        feeds = gmp.get_feeds()
+        return {
+            "gmp_version": _elem_text(version, "version"),
+            "feed_owner_set": _elem_flag(feeds, "feed_owner_set"),
+            "feed_resources_access": _elem_flag(feeds, "feed_resources_access"),
+            "feeds": [_feed_to_dict(feed) for feed in feeds.findall("feed")],
+        }
+
+    return await _read_gvm("get_system_info", _fetch)
 
 
 @mcp.tool()

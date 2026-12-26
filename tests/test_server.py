@@ -15,6 +15,7 @@ from openvas_mcp.server import (
     create_target,
     fetch_scan_results,
     get_scan_status,
+    get_system_info,
     list_scan_configs,
     list_scanners,
     list_targets,
@@ -364,6 +365,81 @@ class TestListScanners:
     async def test_failure_returns_error_dict(self, gmp_session_mock, failure, code):
         gmp_session_mock.get_scanners.side_effect = failure
         result = await list_scanners()
+        assert result["error"] is True
+        assert result["code"] == code
+
+
+_FEEDS_XML = """
+<get_feeds_response status="200" status_text="OK">
+  <feed_owner_set>1</feed_owner_set>
+  <feed_roles_set>1</feed_roles_set>
+  <feed_resources_access>0</feed_resources_access>
+  <feed>
+    <type>NVT</type><name></name><version></version><description></description>
+    <sync_not_available><error>Scanner is still starting</error></sync_not_available>
+  </feed>
+  <feed>
+    <type>SCAP</type><name>Greenbone SCAP Feed</name><version>202612250506</version>
+    <description>long text</description>
+    <currently_syncing><timestamp>Fri Dec 25 05:06:00 2026</timestamp></currently_syncing>
+  </feed>
+  <feed>
+    <type>GVMD_DATA</type><name>Greenbone Data Objects Feed</name>
+    <version>202612250506</version><description>long text</description>
+  </feed>
+</get_feeds_response>
+"""
+
+
+class TestGetSystemInfo:
+    @pytest.fixture(autouse=True)
+    def _responses(self, gmp_session_mock):
+        gmp_session_mock.get_version.return_value = ET.fromstring(
+            "<get_version_response><version>22.7</version></get_version_response>"
+        )
+        gmp_session_mock.get_feeds.return_value = ET.fromstring(_FEEDS_XML)
+
+    async def test_returns_version_and_feed_status(self):
+        assert await get_system_info() == {
+            "gmp_version": "22.7",
+            "feed_owner_set": True,
+            "feed_resources_access": False,
+            "feeds": [
+                {
+                    "type": "NVT",
+                    "name": "",
+                    "version": "",
+                    "syncing": False,
+                    "status_error": "Scanner is still starting",
+                },
+                {
+                    "type": "SCAP",
+                    "name": "Greenbone SCAP Feed",
+                    "version": "202612250506",
+                    "syncing": True,
+                    "status_error": "",
+                },
+                {
+                    "type": "GVMD_DATA",
+                    "name": "Greenbone Data Objects Feed",
+                    "version": "202612250506",
+                    "syncing": False,
+                    "status_error": "",
+                },
+            ],
+        }
+
+    async def test_unreported_flags_are_null(self, gmp_session_mock):
+        gmp_session_mock.get_feeds.return_value = ET.fromstring("<get_feeds_response/>")
+        result = await get_system_info()
+        assert result["feed_owner_set"] is None
+        assert result["feed_resources_access"] is None
+        assert result["feeds"] == []
+
+    @pytest.mark.parametrize(("failure", "code"), _gvm_failures())
+    async def test_failure_returns_error_dict(self, gmp_session_mock, failure, code):
+        gmp_session_mock.get_feeds.side_effect = failure
+        result = await get_system_info()
         assert result["error"] is True
         assert result["code"] == code
 
@@ -1527,6 +1603,12 @@ class TestToolAuthzEnforcement:
         assert result["error"] is True
         assert result["code"] == "forbidden"
         gmp_session_mock.get_scanners.assert_not_called()
+
+    async def test_get_system_info_denied(self, gmp_session_mock, deny_all_policy):
+        result = await get_system_info()
+        assert result["code"] == "forbidden"
+        gmp_session_mock.get_version.assert_not_called()
+        gmp_session_mock.get_feeds.assert_not_called()
 
     async def test_list_tasks_denied(self, gmp_session_mock, deny_all_policy):
         result = await list_tasks()
