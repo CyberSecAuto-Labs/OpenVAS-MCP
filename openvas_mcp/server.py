@@ -31,6 +31,7 @@ KNOWN_TOOLS: frozenset[str] = frozenset(
         "create_target",
         "start_scan",
         "start_task",
+        "stop_scan",
         "get_scan_status",
         "fetch_scan_results",
         "list_scan_configs",
@@ -135,6 +136,11 @@ _RELATIVE_UNITS_HELP = (
 # startable states, so a status a future gvmd adds falls through to GVM, which
 # is authoritative either way.
 _ACTIVE_TASK_STATES = frozenset({"Requested", "Queued", "Running", "Stop Requested", "Processing"})
+
+# Task states with no scan to stop. gvmd answers a stop in these states with a plain
+# 200, as if a scan had been stopped. Also a denylist, so any other status falls
+# through to GVM; "Stop Requested" is left out so a stuck stop can be retried.
+_NOT_RUNNING_TASK_STATES = frozenset({"New", "Done", "Stopped", "Interrupted"})
 
 
 # ---------------------------------------------------------------------------
@@ -997,6 +1003,83 @@ async def start_task(task_id: str) -> dict[str, Any]:
         },
     )
     return result
+
+
+@mcp.tool()
+async def stop_scan(task_id: str) -> dict[str, Any]:
+    """Stop a running or queued scan. Results found so far are kept.
+
+    Stops the task whoever started it, including scans started outside MCP. The
+    returned status is "stopped", or "stop_requested" if GVM is still stopping it;
+    in that case use get_scan_status to see when it has stopped.
+
+    A scan started moments ago returns a not_ready error and keeps running: call
+    stop_scan again after a few seconds until it succeeds.
+
+    After a gvm_response_error, do not assume the scan has stopped: GVM may show the
+    task as Stopped while the scanner still runs it.
+
+    Args:
+        task_id: UUID of the scan task to stop.
+    """
+    identity = get_current_client()
+    client_id = identity.client_id if identity else "stdio"
+    if not get_policy().is_tool_allowed("stop_scan", identity):
+        logger.warning("operation denied", extra={"tool": "stop_scan", "client_id": client_id})
+        return _err("forbidden", "Operation not permitted")
+    logger.info(
+        "tool invoked",
+        extra={"tool": "stop_scan", "params": {"task_id": task_id}, "client_id": client_id},
+    )
+    if err := _validate_uuid(task_id, "task_id"):
+        return err
+
+    def _check_and_stop() -> tuple[str, dict[str, Any] | None]:
+        with gmp_session() as gmp:
+            task = gmp.get_task(task_id).find("task")
+            if task is None:
+                return "", _err("not_found", f"Task {task_id} not found")
+            # Advisory only: the scan may still finish between this read and the stop.
+            status = _elem_text(task, "status")
+            if status in _NOT_RUNNING_TASK_STATES:
+                return "", _err("conflict", f"Task {task_id} is not running (status: {status})")
+            # gvmd has not handed a Requested scan to the scanner yet. Stopping it now
+            # marks the task Stopped, but the scanner still receives and runs the scan,
+            # where GVM can no longer see or stop it.
+            if status == "Requested":
+                return "", _err(
+                    "not_ready",
+                    f"Task {task_id} is still being handed to the scanner and cannot be "
+                    "stopped safely yet; nothing was stopped. Retry in a few seconds",
+                )
+            # 200 means the scan has stopped, 202 that a stop was requested.
+            stopped = gmp.stop_task(task_id).get("status") == "200"
+            return "stopped" if stopped else "stop_requested", None
+
+    try:
+        # Not under _scan_start_lock: a stop must not wait for scans being launched.
+        stop_status, err = await asyncio.to_thread(_check_and_stop)
+    except GvmResponseError as e:
+        logger.error("GMP response error", extra={"tool": "stop_scan", "error": str(e)})
+        return _err("gvm_response_error", str(e))
+    except GvmServerError as e:
+        logger.error("GMP server error", extra={"tool": "stop_scan", "error": str(e)})
+        return _err("gvm_server_error", str(e))
+    except GvmError as e:
+        logger.error("GMP error", extra={"tool": "stop_scan", "error": str(e)})
+        return _err("gvm_error", str(e))
+    except OSError as e:
+        logger.error("connection error", extra={"tool": "stop_scan", "error": str(e)})
+        return _err("connection_error", _sanitize_os_error(e))
+
+    if err:
+        return err
+
+    logger.info(
+        "tool completed",
+        extra={"tool": "stop_scan", "status": "ok", "client_id": client_id},
+    )
+    return {"task_id": task_id, "status": stop_status}
 
 
 @mcp.tool()

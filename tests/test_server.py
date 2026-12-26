@@ -22,6 +22,7 @@ from openvas_mcp.server import (
     mcp,
     start_scan,
     start_task,
+    stop_scan,
 )
 
 # ---------------------------------------------------------------------------
@@ -869,6 +870,104 @@ class TestStartTask:
 
 
 # ---------------------------------------------------------------------------
+# stop_scan
+# ---------------------------------------------------------------------------
+
+
+def _stop_task_xml(status: str = "200") -> ET.Element:
+    return ET.fromstring(f'<stop_task_response status="{status}"/>')
+
+
+class TestStopScan:
+    @pytest.mark.parametrize(
+        ("gmp_status", "expected"), [("200", "stopped"), ("202", "stop_requested")]
+    )
+    async def test_reports_whether_the_stop_has_completed(
+        self, gmp_session_mock, gmp_status, expected
+    ):
+        gmp_session_mock.get_task.return_value = _task_xml(status="Running")
+        gmp_session_mock.stop_task.return_value = _stop_task_xml(gmp_status)
+        result = await stop_scan(task_id=_VALID_UUID)
+        assert result == {"task_id": _VALID_UUID, "status": expected}
+        gmp_session_mock.stop_task.assert_called_once_with(_VALID_UUID)
+
+    @pytest.mark.parametrize("status", ["Queued", "Stop Requested", "Some New State"])
+    async def test_other_states_are_left_to_gvm(self, gmp_session_mock, status):
+        gmp_session_mock.get_task.return_value = _task_xml(status=status)
+        gmp_session_mock.stop_task.return_value = _stop_task_xml()
+        result = await stop_scan(task_id=_VALID_UUID)
+        assert result["status"] == "stopped"
+
+    @pytest.mark.parametrize("status", ["New", "Done", "Stopped", "Interrupted"])
+    async def test_conflict_when_not_running(self, gmp_session_mock, status):
+        """gvmd answers 200 here, which would read as a scan having been stopped."""
+        gmp_session_mock.get_task.return_value = _task_xml(status=status)
+        result = await stop_scan(task_id=_VALID_UUID)
+        assert result["error"] is True
+        assert result["code"] == "conflict"
+        assert status in result["message"]
+        gmp_session_mock.stop_task.assert_not_called()
+
+    async def test_requested_scan_is_not_stopped_yet(self, gmp_session_mock):
+        """gvmd marks it Stopped, but still hands it to the scanner, which runs it."""
+        gmp_session_mock.get_task.return_value = _task_xml(status="Requested")
+        result = await stop_scan(task_id=_VALID_UUID)
+        assert result["error"] is True
+        assert result["code"] == "not_ready"
+        gmp_session_mock.stop_task.assert_not_called()
+
+    async def test_invalid_uuid_validation_error(self, gmp_session_mock):
+        result = await stop_scan(task_id="not-a-uuid")
+        assert result["error"] is True
+        assert result["code"] == "validation_error"
+        gmp_session_mock.get_task.assert_not_called()
+
+    async def test_task_not_found(self, gmp_session_mock):
+        gmp_session_mock.get_task.return_value = ET.fromstring("<get_tasks_response/>")
+        result = await stop_scan(task_id=_VALID_UUID)
+        assert result["error"] is True
+        assert result["code"] == "not_found"
+        gmp_session_mock.stop_task.assert_not_called()
+
+    async def test_gmp_and_connection_errors_are_mapped(self, gmp_session_mock):
+        from gvm.errors import GvmError, GvmResponseError, GvmServerError
+
+        gmp_session_mock.get_task.return_value = _task_xml(status="Running")
+        for exc, code in [
+            (GvmResponseError("400", "Permission denied"), "gvm_response_error"),
+            (GvmServerError("500", "internal error"), "gvm_server_error"),
+            (GvmError("fail"), "gvm_error"),
+            (OSError("refused"), "connection_error"),
+        ]:
+            gmp_session_mock.stop_task.side_effect = exc
+            result = await stop_scan(task_id=_VALID_UUID)
+            assert result["error"] is True
+            assert result["code"] == code
+
+    async def test_client_may_stop_a_scan_outside_its_allowed_cidrs(
+        self, gmp_session_mock, cidr_restricted_policy
+    ):
+        gmp_session_mock.get_task.return_value = _task_xml(status="Running")
+        gmp_session_mock.get_target.return_value = _target_xml(hosts="192.168.1.1")
+        gmp_session_mock.stop_task.return_value = _stop_task_xml()
+        result = await stop_scan(task_id=_VALID_UUID)
+        assert result["status"] == "stopped"
+
+    async def test_does_not_wait_for_a_scan_launch(self, gmp_session_mock):
+        from openvas_mcp.server import _scan_start_lock
+
+        gmp_session_mock.get_task.return_value = _task_xml(status="Running")
+        gmp_session_mock.stop_task.return_value = _stop_task_xml()
+        async with _scan_start_lock:
+            result = await asyncio.wait_for(stop_scan(task_id=_VALID_UUID), timeout=5)
+        assert result["status"] == "stopped"
+
+    async def test_registered_and_known_to_the_policy(self):
+        assert "stop_scan" in {tool.name for tool in await mcp.list_tools()}
+        assert "stop_scan" in KNOWN_TOOLS
+
+
+# ---------------------------------------------------------------------------
 # fetch_scan_results
 # ---------------------------------------------------------------------------
 
@@ -1355,6 +1454,13 @@ class TestToolAuthzEnforcement:
         assert result["code"] == "forbidden"
         gmp_session_mock.get_task.assert_not_called()
         gmp_session_mock.start_task.assert_not_called()
+
+    async def test_stop_scan_denied(self, gmp_session_mock, deny_all_policy):
+        result = await stop_scan(task_id=_VALID_UUID)
+        assert result["error"] is True
+        assert result["code"] == "forbidden"
+        gmp_session_mock.get_task.assert_not_called()
+        gmp_session_mock.stop_task.assert_not_called()
 
     async def test_fetch_scan_results_denied(self, gmp_session_mock, deny_all_policy):
         result = await fetch_scan_results(task_id=_VALID_UUID)
