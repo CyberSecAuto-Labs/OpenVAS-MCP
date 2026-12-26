@@ -40,7 +40,7 @@ Authorization policy lives in a YAML file (`MCP_POLICY_FILE`) rather than code o
 
 The policy engine is deny-by-default at the per-client level: if a `clients` block exists and a client is not listed, they fall back to the `default` block. If no `default` block is defined, the built-in default permits everything — this keeps the server usable without a policy file for trusted deployments.
 
-CIDR rules are enforced when a target is created and again when a scan is launched. `start_scan` and `start_task` receive only a target or task UUID, so for a restricted client the server reads the target's hosts from GVM before starting. This covers targets created outside MCP or before the policy was tightened. If any host is not allowed, or the hosts cannot be read, nothing is started. The error does not name the denied hosts, since the caller may not know them; they are logged instead.
+CIDR rules are enforced when a target is created and again when a scan is launched. `start_scan`, `start_task` and `resume_scan` receive only a target or task UUID, so for a restricted client the server reads the target's hosts from GVM before starting. This covers targets created outside MCP or before the policy was tightened. If any host is not allowed, or the hosts cannot be read, nothing is started. The error does not name the denied hosts, since the caller may not know them; they are logged instead.
 
 `stop_scan` has no host check. The server does not track who started a scan, so any client allowed to use the tool can stop any scan GVM lets the service account stop, including scans started outside MCP. Leave it out of `allowed_tools` for clients that should not.
 
@@ -68,13 +68,15 @@ CIDR rules are enforced when a target is created and again when a scan is launch
 
 - **`start_task`'s status check is advisory.** The tool reads a task's status and returns `conflict` if it is already active, but the status can change between that read and the start — a GVM schedule, the GSA web UI, another MCP replica or a second worker process can all start the same task. `_scan_start_lock` serialises starts within one process only. GVM remains authoritative and its rejection surfaces as `gvm_response_error`.
 
+- **`resume_scan` continues the existing report.** GVM adds to the unfinished report instead of creating a new one, skips the hosts that were already finished, and scans the others from the start. It uses the target as it is now, so the host check applies to its current hosts. GVM resumes only `Stopped` and `Interrupted` tasks; the tool returns `conflict` for any other status. That check is advisory, as in `start_task`.
+
 - **`stop_scan`'s status check is advisory too.** GVM reports success when asked to stop a task that is not running, so the tool reads the status first and returns `conflict` for those. A scan that finishes between that read and the stop is still reported as stopped.
 
 - **A scan cannot be stopped in its first seconds.** While a task is `Requested`, gvmd has not handed it to the scanner. Stopping it then marks the task `Stopped`, yet the scanner still receives and runs the scan, out of reach of GVM (reproduced on gvmd 26.39.0 with ospd-openvas 22.10.5). `stop_scan` returns `not_ready` in that state and changes nothing; the caller retries.
 
 - **A failed stop can still show as `Stopped`.** If gvmd cannot reach the scanner, for example while it is loading its feed, it answers a stop with an error but marks the task `Stopped` anyway, and the scan stays queued in the scanner. `stop_scan` returns the error as `gvm_response_error`; a later call returns `conflict`, because GVM reports the task as stopped.
 
-- **The concurrency limit counts only `status=Running`.** Tasks in `Requested` or `Queued` are not counted, so a burst of starts can briefly overshoot `max_concurrent_scans`. `start_task` makes this cheaper to trigger than `start_scan` did.
+- **The concurrency limit counts only `status=Running`.** Tasks in `Requested` or `Queued` are not counted, so a burst of starts can briefly overshoot `max_concurrent_scans`. `start_task` and `resume_scan` make this cheaper to trigger than `start_scan` did.
 
 - **`list_tasks` is paged by GVM.** GVM pages every task list by the service account's *Rows Per Page* setting (10 and 100 have both been observed, so do not assume a number), so large deployments see a truncated list. Pass `rows=-1` for every task, or `rows=N` to page. Note that `rows=-1` is not literally unlimited: gvmd rewrites it to the account's *Max Rows Per Page* (1000 by default). A supplied filter is merged with GVM's built-in defaults rather than replacing them — `name~x` is run as `apply_overrides=0 min_qod=70 name~x first=1 rows=100 sort=name` — so a filter without `rows=` still returns a single page. (The account's saved *Tasks Filter* is not merged in.)
 

@@ -32,6 +32,7 @@ KNOWN_TOOLS: frozenset[str] = frozenset(
         "start_scan",
         "start_task",
         "stop_scan",
+        "resume_scan",
         "get_scan_status",
         "fetch_scan_results",
         "list_scan_configs",
@@ -41,8 +42,8 @@ KNOWN_TOOLS: frozenset[str] = frozenset(
     }
 )
 
-# Serialises the check-and-start sequence in start_scan and start_task to
-# prevent a TOCTOU race where concurrent callers all observe active < max_scans
+# Serialises the check-and-start sequence in start_scan, start_task and resume_scan
+# to prevent a TOCTOU race where concurrent callers all observe active < max_scans
 # and all proceed. Process-local: it does not serialise across replicas, nor
 # against scans started outside MCP.
 _scan_start_lock = asyncio.Lock()
@@ -141,6 +142,9 @@ _ACTIVE_TASK_STATES = frozenset({"Requested", "Queued", "Running", "Stop Request
 # 200, as if a scan had been stopped. Also a denylist, so any other status falls
 # through to GVM; "Stop Requested" is left out so a stuck stop can be retried.
 _NOT_RUNNING_TASK_STATES = frozenset({"New", "Done", "Stopped", "Interrupted"})
+
+# The only task states gvmd resumes from.
+_RESUMABLE_TASK_STATES = frozenset({"Stopped", "Interrupted"})
 
 
 # ---------------------------------------------------------------------------
@@ -1080,6 +1084,78 @@ async def stop_scan(task_id: str) -> dict[str, Any]:
         extra={"tool": "stop_scan", "status": "ok", "client_id": client_id},
     )
     return {"task_id": task_id, "status": stop_status}
+
+
+@mcp.tool()
+async def resume_scan(task_id: str) -> dict[str, Any]:
+    """Resume a stopped or interrupted scan, continuing its existing report.
+
+    Hosts that were already finished are not scanned again. The others are scanned from
+    the start. To run the whole scan again with a new report, use start_task instead.
+
+    Only a task whose status is Stopped or Interrupted can be resumed; any other status
+    returns a conflict error. Success means GVM accepted the request: use
+    get_scan_status to follow the scan.
+
+    Args:
+        task_id: UUID of the scan task to resume.
+    """
+    identity = get_current_client()
+    client_id = identity.client_id if identity else "stdio"
+    if not get_policy().is_tool_allowed("resume_scan", identity):
+        logger.warning("operation denied", extra={"tool": "resume_scan", "client_id": client_id})
+        return _err("forbidden", "Operation not permitted")
+    logger.info(
+        "tool invoked",
+        extra={"tool": "resume_scan", "params": {"task_id": task_id}, "client_id": client_id},
+    )
+    if err := _validate_uuid(task_id, "task_id"):
+        return err
+
+    def _check_and_resume() -> tuple[str, dict[str, Any] | None]:
+        with gmp_session() as gmp:
+            task = gmp.get_task(task_id).find("task")
+            if task is None:
+                return "", _err("not_found", f"Task {task_id} not found")
+            task_target_id = _elem_attr(task, "target", "id")
+            if host_err := _launch_host_error(gmp, identity, "resume_scan", task_target_id):
+                return "", host_err
+            # Advisory only, and before the concurrency limit, as in start_task.
+            status = _elem_text(task, "status")
+            if status not in _RESUMABLE_TASK_STATES:
+                return "", _err(
+                    "conflict",
+                    f"Task {task_id} cannot be resumed (status: {status}); "
+                    "only a Stopped or Interrupted scan can",
+                )
+            if limit_err := _concurrency_error(gmp, identity, "resume_scan"):
+                return "", limit_err
+            return gmp.resume_task(task_id).findtext("report_id", ""), None
+
+    try:
+        async with _scan_start_lock:
+            report_id, err = await asyncio.to_thread(_check_and_resume)
+    except GvmResponseError as e:
+        logger.error("GMP response error", extra={"tool": "resume_scan", "error": str(e)})
+        return _err("gvm_response_error", str(e))
+    except GvmServerError as e:
+        logger.error("GMP server error", extra={"tool": "resume_scan", "error": str(e)})
+        return _err("gvm_server_error", str(e))
+    except GvmError as e:
+        logger.error("GMP error", extra={"tool": "resume_scan", "error": str(e)})
+        return _err("gvm_error", str(e))
+    except OSError as e:
+        logger.error("connection error", extra={"tool": "resume_scan", "error": str(e)})
+        return _err("connection_error", _sanitize_os_error(e))
+
+    if err:
+        return err
+
+    logger.info(
+        "tool completed",
+        extra={"tool": "resume_scan", "status": "ok", "client_id": client_id},
+    )
+    return {"task_id": task_id, "report_id": report_id, "status": "resumed"}
 
 
 @mcp.tool()

@@ -20,6 +20,7 @@ from openvas_mcp.server import (
     list_targets,
     list_tasks,
     mcp,
+    resume_scan,
     start_scan,
     start_task,
     stop_scan,
@@ -968,6 +969,86 @@ class TestStopScan:
 
 
 # ---------------------------------------------------------------------------
+# resume_scan
+# ---------------------------------------------------------------------------
+
+
+def _resume_task_xml(report_id: str = _VALID_UUID2) -> ET.Element:
+    return ET.fromstring(
+        f'<resume_task_response status="202"><report_id>{report_id}</report_id>'
+        "</resume_task_response>"
+    )
+
+
+class TestResumeScan:
+    @pytest.mark.parametrize("status", ["Stopped", "Interrupted"])
+    async def test_resumes_an_unfinished_scan(self, gmp_session_mock, status):
+        gmp_session_mock.get_task.return_value = _task_xml(status=status)
+        gmp_session_mock.resume_task.return_value = _resume_task_xml()
+        result = await resume_scan(task_id=_VALID_UUID)
+        assert result == {
+            "task_id": _VALID_UUID,
+            "report_id": _VALID_UUID2,
+            "status": "resumed",
+        }
+        gmp_session_mock.resume_task.assert_called_once_with(_VALID_UUID)
+        gmp_session_mock.start_task.assert_not_called()
+
+    @pytest.mark.parametrize("status", ["New", "Done", "Requested", "Running", "Stop Requested"])
+    async def test_conflict_when_there_is_nothing_to_resume(self, gmp_session_mock, status):
+        gmp_session_mock.get_task.return_value = _task_xml(status=status)
+        result = await resume_scan(task_id=_VALID_UUID)
+        assert result["error"] is True
+        assert result["code"] == "conflict"
+        assert status in result["message"]
+        gmp_session_mock.resume_task.assert_not_called()
+
+    async def test_invalid_uuid_validation_error(self, gmp_session_mock):
+        result = await resume_scan(task_id="not-a-uuid")
+        assert result["error"] is True
+        assert result["code"] == "validation_error"
+        gmp_session_mock.get_task.assert_not_called()
+
+    async def test_task_not_found(self, gmp_session_mock):
+        gmp_session_mock.get_task.return_value = ET.fromstring("<get_tasks_response/>")
+        result = await resume_scan(task_id=_VALID_UUID)
+        assert result["error"] is True
+        assert result["code"] == "not_found"
+        gmp_session_mock.resume_task.assert_not_called()
+
+    @pytest.mark.parametrize(("failure", "code"), _gvm_failures())
+    async def test_failure_returns_error_dict(self, gmp_session_mock, failure, code):
+        gmp_session_mock.get_task.return_value = _task_xml(status="Stopped")
+        gmp_session_mock.resume_task.side_effect = failure
+        result = await resume_scan(task_id=_VALID_UUID)
+        assert result["error"] is True
+        assert result["code"] == code
+
+    async def test_rate_limited_when_limit_reached(self, gmp_session_mock):
+        original = get_policy()
+        set_policy(
+            Policy(
+                default_policy=ClientPolicy(
+                    allowed_tools=["*"], allowed_cidrs=["*"], max_concurrent_scans=1
+                )
+            )
+        )
+        gmp_session_mock.get_task.return_value = _task_xml(status="Stopped")
+        gmp_session_mock.get_tasks.return_value = _task_xml(tid=_VALID_UUID2, status="Running")
+        try:
+            result = await resume_scan(task_id=_VALID_UUID)
+        finally:
+            set_policy(original)
+        assert result["error"] is True
+        assert result["code"] == "rate_limited"
+        gmp_session_mock.resume_task.assert_not_called()
+
+    async def test_registered_and_known_to_the_policy(self):
+        assert "resume_scan" in {tool.name for tool in await mcp.list_tools()}
+        assert "resume_scan" in KNOWN_TOOLS
+
+
+# ---------------------------------------------------------------------------
 # fetch_scan_results
 # ---------------------------------------------------------------------------
 
@@ -1462,6 +1543,11 @@ class TestToolAuthzEnforcement:
         gmp_session_mock.get_task.assert_not_called()
         gmp_session_mock.start_task.assert_not_called()
 
+    async def test_resume_scan_denied(self, gmp_session_mock, deny_all_policy):
+        result = await resume_scan(task_id=_VALID_UUID)
+        assert result["code"] == "forbidden"
+        gmp_session_mock.get_task.assert_not_called()
+
     async def test_stop_scan_denied(self, gmp_session_mock, deny_all_policy):
         result = await stop_scan(task_id=_VALID_UUID)
         assert result["error"] is True
@@ -1516,20 +1602,29 @@ class TestCreateTargetCIDRPolicy:
 
 
 def _launchable(gmp: MagicMock, hosts: str, task_target_id: str = _VALID_UUID2) -> None:
-    """Set up a GVM holding one idle task whose target covers `hosts`."""
+    """Set up a GVM holding one stopped task whose target covers `hosts`."""
     gmp.get_target.return_value = _target_xml(tid=_VALID_UUID2, hosts=hosts)
-    gmp.get_task.return_value = _task_xml(status="Done", target_id=task_target_id)
+    gmp.get_task.return_value = _task_xml(status="Stopped", target_id=task_target_id)
     gmp.create_task.return_value = ET.fromstring(f'<create_task_response id="{_VALID_UUID}"/>')
     gmp.start_task.return_value = _start_task_xml()
+    gmp.resume_task.return_value = _resume_task_xml()
+
+
+def _assert_nothing_launched(gmp: MagicMock) -> None:
+    gmp.create_task.assert_not_called()
+    gmp.start_task.assert_not_called()
+    gmp.resume_task.assert_not_called()
 
 
 async def _launch(tool: str) -> dict:
     if tool == "start_scan":
         return await start_scan(name="scan", target_id=_VALID_UUID2)
+    if tool == "resume_scan":
+        return await resume_scan(task_id=_VALID_UUID)
     return await start_task(task_id=_VALID_UUID)
 
 
-@pytest.mark.parametrize("tool", ["start_scan", "start_task"])
+@pytest.mark.parametrize("tool", ["start_scan", "start_task", "resume_scan"])
 class TestLaunchHostPolicy:
     """allowed_cidrs is enforced when a scan is launched, not only at create_target."""
 
@@ -1544,13 +1639,12 @@ class TestLaunchHostPolicy:
         _launchable(gmp_session_mock, hosts)
         result = await _launch(tool)
         assert result["code"] == "forbidden"
-        gmp_session_mock.create_task.assert_not_called()
-        gmp_session_mock.start_task.assert_not_called()
+        _assert_nothing_launched(gmp_session_mock)
 
     async def test_allowed_target_is_scanned(self, gmp_session_mock, cidr_restricted_policy, tool):
         _launchable(gmp_session_mock, "10.0.0.1, 10.1.0.0/16, 10.2.0.1-50")
         result = await _launch(tool)
-        assert result["status"] == "started"
+        assert result.get("error") is None
         gmp_session_mock.get_target.assert_called_once_with(_VALID_UUID2)
 
     async def test_error_does_not_reveal_the_hosts(
@@ -1574,13 +1668,12 @@ class TestLaunchHostPolicy:
         gmp_session_mock.get_target.side_effect = GvmResponseError("404", "not found")
         result = await _launch(tool)
         assert result["error"] is True
-        gmp_session_mock.create_task.assert_not_called()
-        gmp_session_mock.start_task.assert_not_called()
+        _assert_nothing_launched(gmp_session_mock)
 
     async def test_unrestricted_client_needs_no_target_lookup(self, gmp_session_mock, tool):
         _launchable(gmp_session_mock, "192.168.1.1")
         result = await _launch(tool)
-        assert result["status"] == "started"
+        assert result.get("error") is None
         gmp_session_mock.get_target.assert_not_called()
 
     async def test_forbidden_is_reported_before_the_scan_limit(self, gmp_session_mock, tool):
@@ -1602,15 +1695,16 @@ class TestLaunchHostPolicy:
         assert result["code"] == "forbidden"
 
 
-class TestStartTaskWithoutTarget:
-    async def test_restricted_client_cannot_start_a_task_with_no_target(
-        self, gmp_session_mock, cidr_restricted_policy
+@pytest.mark.parametrize("tool", ["start_task", "resume_scan"])
+class TestLaunchTaskWithoutTarget:
+    async def test_restricted_client_cannot_launch_a_task_with_no_target(
+        self, gmp_session_mock, cidr_restricted_policy, tool
     ):
         """Container tasks carry an empty target id, so their hosts cannot be checked."""
         _launchable(gmp_session_mock, "10.0.0.1", task_target_id="")
-        result = await start_task(task_id=_VALID_UUID)
+        result = await _launch(tool)
         assert result["code"] == "forbidden"
-        gmp_session_mock.start_task.assert_not_called()
+        _assert_nothing_launched(gmp_session_mock)
 
 
 class TestStartScanConcurrentLimit:
@@ -1684,6 +1778,8 @@ class TestScanStartLockSerialisation:
             ("start_scan", "start_scan"),
             ("start_task", "start_task"),
             ("start_scan", "start_task"),
+            ("start_task", "resume_scan"),
+            ("resume_scan", "start_task"),
         ],
     )
     async def test_second_launch_waits_and_sees_first(
@@ -1712,14 +1808,16 @@ class TestScanStartLockSerialisation:
             return _start_task_xml()
 
         gmp_session_mock.get_tasks.side_effect = _get_tasks
-        gmp_session_mock.get_task.return_value = _task_xml(status="Done")
+        gmp_session_mock.get_task.return_value = _task_xml(status="Stopped")
         gmp_session_mock.create_task.return_value = ET.fromstring(
             f'<create_task_response id="{_VALID_UUID}"/>'
         )
         gmp_session_mock.start_task.side_effect = _start
+        gmp_session_mock.resume_task.side_effect = _start
         launch = {
             "start_scan": lambda: start_scan(name="scan", target_id=_VALID_UUID),
             "start_task": lambda: start_task(task_id=_VALID_UUID),
+            "resume_scan": lambda: resume_scan(task_id=_VALID_UUID),
         }
 
         original = get_policy()
@@ -1745,7 +1843,7 @@ class TestScanStartLockSerialisation:
             release.set()
             set_policy(original)
 
-        assert result_a["status"] == "started"
+        assert result_a.get("error") is None
         assert result_b["error"] is True
         assert result_b["code"] == "rate_limited"
         assert len(start_calls) == 1

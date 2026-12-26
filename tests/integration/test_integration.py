@@ -26,6 +26,7 @@ from openvas_mcp.server import (
     list_scanners,
     list_targets,
     list_tasks,
+    resume_scan,
     start_task,
     stop_scan,
 )
@@ -330,6 +331,25 @@ class TestStopScan:
 
     async def test_nonexistent_task_returns_not_found(self):
         result = await stop_scan(task_id="00000000-0000-0000-0000-000000000000")
+        assert result.get("error") is True
+        assert result["code"] in ("not_found", "gvm_response_error", "gvm_error")
+
+
+# ---------------------------------------------------------------------------
+# resume_scan
+# ---------------------------------------------------------------------------
+
+
+class TestResumeScan:
+    """No test here resumes a real scan — only the rejection paths are exercised."""
+
+    async def test_invalid_uuid_returns_validation_error(self):
+        result = await resume_scan(task_id="not-a-uuid")
+        assert result.get("error") is True
+        assert result["code"] == "validation_error"
+
+    async def test_nonexistent_task_returns_not_found(self):
+        result = await resume_scan(task_id="00000000-0000-0000-0000-000000000000")
         assert result.get("error") is True
         assert result["code"] in ("not_found", "gvm_response_error", "gvm_error")
 
