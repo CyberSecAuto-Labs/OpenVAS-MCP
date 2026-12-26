@@ -24,6 +24,7 @@ clients:
       - list_tasks
       - list_scan_configs
       - list_scanners
+      - get_system_info
       - get_scan_status
       - fetch_scan_results
     allowed_cidrs: ["*"]

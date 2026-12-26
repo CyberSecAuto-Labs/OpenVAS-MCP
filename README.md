@@ -146,6 +146,7 @@ See [docs/configuration.md](docs/configuration.md) for the full reference, inclu
 | `list_tasks` | Return scan tasks with severity, last-report and target info, optionally narrowed with a GMP filter term |
 | `list_scan_configs` | Return available scan configurations, for `start_scan`'s `scan_config_id` |
 | `list_scanners` | Return available scanners, for `start_scan`'s `scanner_id` |
+| `get_system_info` | Return the GMP version and feed status, to see why scan configs are missing or a scan cannot start |
 | `start_scan` | Create and start a scan against a target |
 | `start_task` | Re-run an existing scan task by UUID |
 | `stop_scan` | Stop a running or queued scan, keeping the results found so far |
