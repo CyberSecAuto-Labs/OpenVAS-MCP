@@ -213,7 +213,8 @@ _SCAN_CONFIGS_XML = f"""
     <config id="{_VALID_UUID}">
         <name>Full and fast</name>
         <comment>Most NVTs</comment>
-        <predefined>1</predefined>
+        <writable>0</writable>
+        <predefined>0</predefined>
         <family_count>63<growing>1</growing></family_count>
         <nvt_count>98000<growing>1</growing></nvt_count>
         <usage_type>scan</usage_type>
@@ -221,6 +222,7 @@ _SCAN_CONFIGS_XML = f"""
     <config id="{_VALID_UUID2}">
         <name>Custom web</name>
         <comment/>
+        <writable>1</writable>
         <predefined>0</predefined>
         <family_count>2<growing>0</growing></family_count>
         <nvt_count>150<growing>0</growing></nvt_count>
@@ -295,6 +297,13 @@ class TestListScanConfigs:
         assert row["predefined"] is None
         assert row["family_count"] is None
         assert row["nvt_count"] is None
+
+    async def test_predefined_element_is_used_when_gvmd_sets_it(self, gmp_session_mock):
+        gmp_session_mock.get_scan_configs.return_value = ET.fromstring(
+            f'<get_configs_response><config id="{_VALID_UUID}"><predefined>1</predefined></config>'
+            "</get_configs_response>"
+        )
+        assert (await list_scan_configs())[0]["predefined"] is True
 
     async def test_requests_more_than_the_default_page(self, gmp_session_mock):
         """Without rows=-1 gvmd returns one short default page and drops the rest."""

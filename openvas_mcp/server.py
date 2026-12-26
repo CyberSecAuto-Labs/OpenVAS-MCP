@@ -224,6 +224,10 @@ def _target_to_dict(target: ET.Element) -> dict[str, Any]:
 def _scan_config_to_dict(config: ET.Element) -> dict[str, Any]:
     """Flatten a GMP <config> element. None means gvmd did not report the value."""
     predefined = _elem_int(config, "predefined")
+    # gvmd reads <predefined> from the wrong column and always sends 0. It makes
+    # exactly the predefined configs unwritable, so <writable> gives the real value.
+    if _elem_int(config, "writable") == 0:
+        predefined = 1
     return {
         "id": config.get("id", ""),
         "name": _elem_text(config, "name"),
