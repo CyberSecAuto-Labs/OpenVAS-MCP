@@ -8,7 +8,7 @@ import logging
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 from gvm.errors import GvmError, GvmResponseError, GvmServerError
 from mcp.server.mcpserver import Context, MCPServer
@@ -38,6 +38,8 @@ KNOWN_TOOLS: frozenset[str] = frozenset(
         "get_scan_status",
         "get_system_info",
         "fetch_scan_results",
+        "get_report",
+        "list_reports",
         "list_scan_configs",
         "list_scanners",
         "list_targets",
@@ -64,50 +66,84 @@ _UUID_RE = re.compile(
 
 _MAX_FILTER_LEN = 1000
 
+
 # GMP filter keywords, grouped by the value grammar gvmd expects. Every entry was
 # verified against a live gvmd: a keyword outside this set is dropped from the filter
 # without any error, which *widens* the result set, so unknown keywords are rejected at
 # the boundary rather than passed through. Notably rejected because gvmd ignores them
 # for tasks: progress, permission, alterable, in_use, observers, config, scanner,
 # average_duration, overrides, notes, levels, timezone.
-_FILTER_TEXT_COLUMNS = frozenset(
-    {
-        "uuid",
-        "name",
-        "comment",
-        "status",
-        "trend",
-        "schedule",
-        "owner",
-        "hosts",
-        "usage_type",
-        "tag",
-        "target",
-        "threat",
-    }
+# Reports support a different set (see _REPORT_FILTER_COLUMNS).
+class _FilterColumns(NamedTuple):
+    """The columns gvmd filters one entity type by, grouped by value grammar."""
+
+    text: frozenset[str]
+    numeric: frozenset[str]
+    date: frozenset[str]
+
+    @property
+    def all(self) -> frozenset[str]:
+        return self.text | self.numeric | self.date
+
+
+_TASK_FILTER_COLUMNS = _FilterColumns(
+    text=frozenset(
+        {
+            "uuid",
+            "name",
+            "comment",
+            "status",
+            "trend",
+            "schedule",
+            "owner",
+            "hosts",
+            "usage_type",
+            "tag",
+            "target",
+            "threat",
+        }
+    ),
+    numeric=frozenset(
+        {
+            "total",
+            "severity",
+            "false_positive",
+            "log",
+            "low",
+            "medium",
+            "high",
+            "result_hosts",
+            "fp_per_host",
+        }
+    ),
+    date=frozenset({"last", "created", "modified", "next_due"}),
 )
-_FILTER_NUMERIC_COLUMNS = frozenset(
-    {
-        "total",
-        "severity",
-        "false_positive",
-        "log",
-        "low",
-        "medium",
-        "high",
-        "result_hosts",
-        "fp_per_host",
-    }
+
+# Verified the same way. gvmd ignores these for reports although it honours them for
+# tasks: comment, trend, schedule, usage_type, target, threat, total, last.
+_REPORT_FILTER_COLUMNS = _FilterColumns(
+    text=frozenset({"uuid", "name", "status", "owner", "task", "task_id", "tag"}),
+    numeric=frozenset(
+        {
+            "severity",
+            "false_positive",
+            "log",
+            "low",
+            "medium",
+            "high",
+            "critical",
+            "hosts",
+            "result_hosts",
+            "fp_per_host",
+        }
+    ),
+    date=frozenset({"date", "created", "modified", "scan_start", "scan_end"}),
 )
-_FILTER_DATE_COLUMNS = frozenset({"last", "created", "modified", "next_due"})
-_FILTER_COLUMNS = _FILTER_TEXT_COLUMNS | _FILTER_NUMERIC_COLUMNS | _FILTER_DATE_COLUMNS
 
 # Paging/sorting keywords: not columns, but honoured by gvmd.
 _FILTER_NUMERIC_CONTROLS = frozenset({"rows", "first", "min_qod"})
 _FILTER_SORT_CONTROLS = frozenset({"sort", "sort-reverse"})
-_FILTER_KEYWORDS = (
-    _FILTER_COLUMNS | _FILTER_NUMERIC_CONTROLS | _FILTER_SORT_CONTROLS | {"apply_overrides"}
-)
+_FILTER_CONTROLS = _FILTER_NUMERIC_CONTROLS | _FILTER_SORT_CONTROLS | {"apply_overrides"}
 
 # Boolean operators. GMP ORs adjacent terms by default, so "and" is significant.
 _FILTER_BOOLEANS = frozenset({"and", "or", "not"})
@@ -280,6 +316,66 @@ def _feed_to_dict(feed: ET.Element) -> dict[str, Any]:
     }
 
 
+_SEVERITY_LEVELS = ("critical", "high", "medium", "low", "log", "false_positive")
+
+
+def _report_to_dict(report: ET.Element) -> dict[str, Any]:
+    """Flatten the metadata of a GMP <report> element. None means gvmd did not report it.
+
+    gvmd nests the scan's own <report> in an outer one. The "filtered" figures are used
+    because they leave out low-confidence results, as last_report's severity does.
+    """
+    scan = report.find("report")
+    task = report.find("task")
+    counts = scan.find("result_count") if scan is not None else None
+    target = scan.find("task/target") if scan is not None else None
+    return {
+        "id": report.get("id", ""),
+        "task_id": task.get("id", "") if task is not None else "",
+        "task_name": _elem_text(task, "name"),
+        "target_id": target.get("id", "") if target is not None else "",
+        "target_name": _elem_text(target, "name"),
+        "status": _elem_text(scan, "scan_run_status"),
+        "created": _elem_text(report, "creation_time"),
+        "scan_start": _elem_text(scan, "scan_start"),
+        "scan_end": _elem_text(scan, "scan_end"),
+        "host_count": _elem_int(scan, "hosts/count"),
+        "severity": _elem_float(scan, "severity/filtered"),
+        "result_count": _elem_int(counts, "filtered"),
+        "total_result_count": _elem_int(counts, "full"),
+        "severity_counts": {
+            level: _elem_int(counts, f"{level}/filtered") for level in _SEVERITY_LEVELS
+        },
+    }
+
+
+def _results_to_dicts(response: ET.Element, min_severity: float) -> list[dict[str, Any]]:
+    """Flatten the results of a get_reports response, most severe first."""
+    results: list[dict[str, Any]] = []
+    for result in response.findall(".//result"):
+        try:
+            severity = float(result.findtext("severity") or "0.0")
+        except ValueError:
+            severity = 0.0
+        if severity < min_severity:
+            continue
+        results.append(
+            {
+                "id": result.get("id", ""),
+                "name": _elem_text(result, "name"),
+                "host": result.findtext("host/ip") or result.findtext("host") or "",
+                "port": result.findtext("port") or "",
+                "severity": severity,
+                "threat": _elem_text(result, "threat"),
+                "qod": _elem_int(result, "qod/value"),
+                "description": _elem_text(result, "description"),
+                "cve": [ref.get("id", "") for ref in result.findall(".//ref[@type='cve']")],
+            }
+        )
+    results.sort(key=lambda r: r["severity"], reverse=True)
+    return results
+
+
 def _fetch_targets(gmp: Any, needed: set[str] | None = None) -> dict[str, ET.Element]:
     """Map target UUIDs to <target> elements, paging past gvmd's row cap.
 
@@ -345,6 +441,12 @@ def _validate_uuid(value: str, field_name: str) -> dict[str, Any] | None:
     return None
 
 
+def _validate_min_severity(value: float) -> dict[str, Any] | None:
+    if not (0.0 <= value <= 10.0):
+        return _err("validation_error", f"min_severity must be between 0.0 and 10.0, got {value}")
+    return None
+
+
 def _validate_name(value: str, field_name: str = "name") -> dict[str, Any] | None:
     if not value.strip():
         return _err("validation_error", f"{field_name} must not be empty")
@@ -407,7 +509,7 @@ def _filter_date_error(value: str) -> str | None:
 
 
 def _validate_filter_term(
-    term: str, field_name: str, keywords: frozenset[str]
+    term: str, field_name: str, columns: _FilterColumns
 ) -> dict[str, Any] | None:
     """Validate one filter term, or None if it is acceptable."""
     if term.lower() in _FILTER_BOOLEANS:
@@ -419,6 +521,7 @@ def _validate_filter_term(
 
     keyword = match["keyword"]
     value = match["value"]
+    keywords = columns.all | _FILTER_CONTROLS
     if keyword not in keywords:
         return _err(
             "validation_error",
@@ -426,21 +529,21 @@ def _validate_filter_term(
             f"silently ignore it and return a wider result set. "
             f"Supported keywords: {', '.join(sorted(keywords))}",
         )
-    if keyword in _FILTER_DATE_COLUMNS and (reason := _filter_date_error(value)):
+    if keyword in columns.date and (reason := _filter_date_error(value)):
         return _err("validation_error", f"{field_name}: {keyword!r} {reason}")
     if (
-        keyword in _FILTER_NUMERIC_COLUMNS or keyword in _FILTER_NUMERIC_CONTROLS
+        keyword in columns.numeric or keyword in _FILTER_NUMERIC_CONTROLS
     ) and not _FILTER_NUMBER_RE.match(value):
         return _err("validation_error", f"{field_name}: {keyword!r} needs a number, got {value!r}")
     if keyword == "apply_overrides" and value not in ("0", "1"):
         return _err(
             "validation_error", f"{field_name}: 'apply_overrides' must be 0 or 1, got {value!r}"
         )
-    if keyword in _FILTER_SORT_CONTROLS and value not in _FILTER_COLUMNS:
+    if keyword in _FILTER_SORT_CONTROLS and value not in columns.all:
         return _err(
             "validation_error",
             f"{field_name}: cannot sort by {value!r}. "
-            f"Sortable columns: {', '.join(sorted(_FILTER_COLUMNS))}",
+            f"Sortable columns: {', '.join(sorted(columns.all))}",
         )
     return None
 
@@ -448,7 +551,7 @@ def _validate_filter_term(
 def _validate_filter(
     value: str,
     field_name: str = "filter_string",
-    keywords: frozenset[str] = _FILTER_KEYWORDS,
+    columns: _FilterColumns = _TASK_FILTER_COLUMNS,
 ) -> dict[str, Any] | None:
     """Validate a GMP filter term.
 
@@ -472,7 +575,7 @@ def _validate_filter(
     if terms is None:
         return _err("validation_error", f"{field_name} has an unbalanced double quote")
     for term in terms:
-        err = _validate_filter_term(term, field_name, keywords)
+        err = _validate_filter_term(term, field_name, columns)
         if err is None:
             continue
         if cfg.mcp_filter_validation == "warn":
@@ -596,14 +699,28 @@ async def list_targets() -> list[dict[str, Any]] | dict[str, Any]:
     return result
 
 
-async def _read_gvm(tool: str, fetch: Callable[[Any], _T]) -> _T | dict[str, Any]:
-    """Authorize and run a read-only GMP fetch that takes no parameters from the client."""
+async def _read_gvm(
+    tool: str,
+    fetch: Callable[[Any], _T],
+    params: dict[str, Any] | None = None,
+    invalid: dict[str, Any] | None = None,
+) -> _T | dict[str, Any]:
+    """Authorize and run a read-only GMP fetch.
+
+    params are the client's arguments, for the log. invalid is the error found when
+    validating them; it is returned only once the client is known to be allowed.
+    """
     identity = get_current_client()
     client_id = identity.client_id if identity else "stdio"
     if not get_policy().is_tool_allowed(tool, identity):
         logger.warning("operation denied", extra={"tool": tool, "client_id": client_id})
         return _err("forbidden", "Operation not permitted")
-    logger.info("tool invoked", extra={"tool": tool, "client_id": client_id})
+    invoked: dict[str, Any] = {"tool": tool, "client_id": client_id}
+    if params is not None:
+        invoked["params"] = params
+    logger.info("tool invoked", extra=invoked)
+    if invalid:
+        return invalid
 
     def _call() -> _T:
         with gmp_session() as gmp:
@@ -623,6 +740,8 @@ async def _read_gvm(tool: str, fetch: Callable[[Any], _T]) -> _T | dict[str, Any
     except OSError as e:
         logger.error("connection error", extra={"tool": tool, "error": str(e)})
         return _err("connection_error", _sanitize_os_error(e))
+    if isinstance(result, dict) and result.get("error"):
+        return result
     extra: dict[str, Any] = {"tool": tool, "status": "ok", "client_id": client_id}
     if isinstance(result, list):
         extra["count"] = len(result)
@@ -1372,10 +1491,8 @@ async def fetch_scan_results(
     )
     if err := _validate_uuid(task_id, "task_id"):
         return err
-    if not (0.0 <= min_severity <= 10.0):
-        return _err(
-            "validation_error", f"min_severity must be between 0.0 and 10.0, got {min_severity}"
-        )
+    if err := _validate_min_severity(min_severity):
+        return err
 
     def _call():
         with gmp_session() as gmp:
@@ -1414,31 +1531,7 @@ async def fetch_scan_results(
     if report_resp is None:
         return _err("not_found", "No completed report found for this task")
 
-    results = []
-    for result in report_resp.findall(".//result"):
-        severity_text = result.findtext("severity") or "0.0"
-        try:
-            severity = float(severity_text)
-        except ValueError:
-            severity = 0.0
-
-        if severity < min_severity:
-            continue
-
-        results.append(
-            {
-                "id": result.get("id", ""),
-                "name": _elem_text(result, "name"),
-                "host": result.findtext("host/ip") or result.findtext("host") or "",
-                "port": result.findtext("port") or "",
-                "severity": severity,
-                "threat": _elem_text(result, "threat"),
-                "description": _elem_text(result, "description"),
-                "cve": [ref.get("id", "") for ref in result.findall(".//ref[@type='cve']")],
-            }
-        )
-
-    results.sort(key=lambda r: r["severity"], reverse=True)
+    results = _results_to_dicts(report_resp, min_severity)
 
     cap = cfg.report_max_results  # 0 means unlimited; only applied when > 0
     truncated = cap > 0 and len(results) > cap
@@ -1466,3 +1559,83 @@ async def fetch_scan_results(
     if truncated:
         return {"results": results, "truncated": True, "cap": cap}
     return results
+
+
+@mcp.tool()
+async def list_reports(filter_string: str = "") -> list[dict[str, Any]] | dict[str, Any]:
+    """Return scan reports without their results. Pass an id to get_report for those.
+
+    severity, result_count and severity_counts leave out results below 70% quality of
+    detection (QoD), unless the filter sets min_qod; total_result_count includes them.
+    A null value means GVM did not report it. Reports of a task in the trashcan are not
+    listed.
+
+    Args:
+        filter_string: Optional GMP filter term, e.g. "task_id=<uuid> rows=-1" for the
+            reports of one task, or "severity>7 and scan_end>-7d". The syntax is that of
+            list_tasks: terms are combined with OR unless you write "and", dates take no
+            UTC offset, and only one page is returned unless you pass "rows=-1". The
+            columns differ from list_tasks; an unsupported one is rejected with
+            validation_error, which lists the supported ones.
+    """
+    filter_string = filter_string.strip()
+    return await _read_gvm(
+        "list_reports",
+        lambda gmp: [
+            _report_to_dict(report)
+            for report in gmp.get_reports(filter_string=filter_string, details=False).findall(
+                "report"
+            )
+        ],
+        params={"filter_string": filter_string},
+        invalid=_validate_filter(filter_string, columns=_REPORT_FILTER_COLUMNS),
+    )
+
+
+@mcp.tool()
+async def get_report(
+    report_id: str, min_severity: float = 0.0, min_qod: int = 70
+) -> dict[str, Any]:
+    """Return one report: the metadata of list_reports plus its results.
+
+    Unlike fetch_scan_results, this reads any report, not only a task's latest one.
+    results is sorted by severity, highest first. truncated is true when the server's
+    limit cut the list; raise min_severity to see less. severity, result_count and
+    severity_counts cover the results that pass min_severity and min_qod, while
+    total_result_count covers the whole report.
+
+    Args:
+        report_id: UUID of the report, from list_reports, list_tasks or start_scan.
+        min_severity: Minimum CVSS severity score to include (0.0-10.0). Default 0.0
+            returns all.
+        min_qod: Minimum quality of detection to include, in percent (0-100). Default 70,
+            GVM's own default. Pass 0 to include unreliable detections.
+    """
+    invalid = _validate_uuid(report_id, "report_id") or _validate_min_severity(min_severity)
+    if not invalid and not 0 <= min_qod <= 100:
+        invalid = _err("validation_error", f"min_qod must be between 0 and 100, got {min_qod}")
+
+    def _fetch(gmp: Any) -> dict[str, Any]:
+        response = gmp.get_report(
+            report_id,
+            filter_string=f"min_qod={min_qod} severity>{min_severity - 0.001:.3f}",
+            ignore_pagination=True,
+            details=True,
+        )
+        report = response.find("report")
+        if report is None:
+            return _err("not_found", f"Report {report_id} not found")
+        results = _results_to_dicts(response, min_severity)
+        cap = cfg.report_max_results  # 0 means unlimited
+        truncated = 0 < cap < len(results)
+        if truncated:
+            results = results[:cap]
+            logger.warning("report results truncated", extra={"tool": "get_report", "cap": cap})
+        return {**_report_to_dict(report), "results": results, "truncated": truncated}
+
+    return await _read_gvm(
+        "get_report",
+        _fetch,
+        params={"report_id": report_id, "min_severity": min_severity, "min_qod": min_qod},
+        invalid=invalid,
+    )

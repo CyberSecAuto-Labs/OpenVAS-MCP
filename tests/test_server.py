@@ -14,8 +14,10 @@ from openvas_mcp.server import (
     KNOWN_TOOLS,
     create_target,
     fetch_scan_results,
+    get_report,
     get_scan_status,
     get_system_info,
+    list_reports,
     list_scan_configs,
     list_scanners,
     list_targets,
@@ -1272,6 +1274,200 @@ class TestFetchScanResults:
 
 
 # ---------------------------------------------------------------------------
+# list_reports / get_report
+# ---------------------------------------------------------------------------
+
+
+def _report_xml(results: str = "", total: int = 3, filtered: int = 2) -> ET.Element:
+    """A get_reports response, including the deprecated counts gvmd still sends."""
+    return ET.fromstring(f"""
+    <get_reports_response status="200" status_text="OK">
+        <report id="{_VALID_UUID}">
+            <name>2026-12-21T10:00:00Z</name>
+            <creation_time>2026-12-21T09:59:00Z</creation_time>
+            <task id="{_VALID_UUID2}"><name>weekly</name></task>
+            <report id="{_VALID_UUID}">
+                <scan_run_status>Done</scan_run_status>
+                <hosts><count>4</count></hosts>
+                <task id="{_VALID_UUID2}"><name>weekly</name><target id="{_VALID_UUID3}">
+                    <name>lab</name></target></task>
+                <scan_start>2026-12-21T10:00:00Z</scan_start>
+                <results>{results}</results>
+                <result_count>{total}<full>{total}</full><filtered>{filtered}</filtered>
+                    <critical><full>1</full><filtered>1</filtered></critical>
+                    <hole deprecated="1"><full>1</full><filtered>0</filtered></hole>
+                    <high><full>1</full><filtered>0</filtered></high>
+                    <medium><full>1</full><filtered>1</filtered></medium>
+                    <low><full>0</full><filtered>0</filtered></low>
+                    <log><full>0</full><filtered>0</filtered></log>
+                    <false_positive><full>0</full><filtered>0</filtered></false_positive>
+                </result_count>
+                <severity><full>9.9</full><filtered>9.8</filtered></severity>
+                <scan_end>2026-12-21T10:06:00Z</scan_end>
+            </report>
+        </report>
+    </get_reports_response>
+    """)
+
+
+_REPORT_ROW = {
+    "id": _VALID_UUID,
+    "task_id": _VALID_UUID2,
+    "task_name": "weekly",
+    "target_id": _VALID_UUID3,
+    "target_name": "lab",
+    "status": "Done",
+    "created": "2026-12-21T09:59:00Z",
+    "scan_start": "2026-12-21T10:00:00Z",
+    "scan_end": "2026-12-21T10:06:00Z",
+    "host_count": 4,
+    "severity": 9.8,
+    "result_count": 2,
+    "total_result_count": 3,
+    "severity_counts": {
+        "critical": 1,
+        "high": 0,
+        "medium": 1,
+        "low": 0,
+        "log": 0,
+        "false_positive": 0,
+    },
+}
+
+
+def _result_xml(rid: str, severity: str, qod: str = "80") -> str:
+    return f"""<result id="{rid}"><name>Vuln {rid}</name><host>10.0.0.1<hostname/></host>
+        <port>443/tcp</port><nvt oid="1"><refs><ref type="cve" id="CVE-2026-1"/></refs></nvt>
+        <threat>High</threat><severity>{severity}</severity>
+        <qod><value>{qod}</value></qod><description>d</description></result>"""
+
+
+class TestListReports:
+    async def test_returns_report_metadata(self, gmp_session_mock):
+        gmp_session_mock.get_reports.return_value = _report_xml()
+        assert await list_reports() == [_REPORT_ROW]
+
+    async def test_asks_gvm_for_the_filtered_list_without_results(self, gmp_session_mock):
+        gmp_session_mock.get_reports.return_value = ET.fromstring("<get_reports_response/>")
+        assert await list_reports(filter_string=f" task_id={_VALID_UUID} rows=-1 ") == []
+        gmp_session_mock.get_reports.assert_called_once_with(
+            filter_string=f"task_id={_VALID_UUID} rows=-1", details=False
+        )
+
+    async def test_unreported_values_are_null(self, gmp_session_mock):
+        gmp_session_mock.get_reports.return_value = ET.fromstring(
+            f'<get_reports_response><report id="{_VALID_UUID}"/></get_reports_response>'
+        )
+        [row] = await list_reports()
+        assert row["id"] == _VALID_UUID
+        assert row["task_id"] == ""
+        for key in ("severity", "host_count", "result_count", "total_result_count"):
+            assert row[key] is None
+        assert set(row["severity_counts"].values()) == {None}
+
+    @pytest.mark.parametrize(
+        "term",
+        ["task~weekly", "scan_start>-7d", "critical>0", "sort-reverse=scan_start", "status=Done"],
+    )
+    async def test_accepts_report_columns(self, gmp_session_mock, term):
+        gmp_session_mock.get_reports.return_value = _report_xml()
+        assert isinstance(await list_reports(filter_string=term), list)
+
+    @pytest.mark.parametrize(
+        "term",
+        ["target=lab", "last>-7d", "total>1", "comment=x", "sort=trend", "hosts=lab", "date>soon"],
+    )
+    async def test_rejects_terms_gvm_ignores_for_reports(self, gmp_session_mock, term):
+        """Some of these work in list_tasks, but gvmd drops them silently for reports."""
+        result = await list_reports(filter_string=term)
+        assert result["error"] is True
+        assert result["code"] == "validation_error"
+        gmp_session_mock.get_reports.assert_not_called()
+
+    @pytest.mark.parametrize(("failure", "code"), _gvm_failures())
+    async def test_failure_returns_error_dict(self, gmp_session_mock, failure, code):
+        gmp_session_mock.get_reports.side_effect = failure
+        result = await list_reports()
+        assert result["error"] is True
+        assert result["code"] == code
+
+
+class TestGetReport:
+    async def test_returns_metadata_and_results_by_severity(self, gmp_session_mock):
+        gmp_session_mock.get_report.return_value = _report_xml(
+            _result_xml("a", "5.0") + _result_xml("b", "9.8", qod="97")
+        )
+        report = await get_report(report_id=_VALID_UUID)
+        results = report.pop("results")
+        assert report == {**_REPORT_ROW, "truncated": False}
+        assert [r["id"] for r in results] == ["b", "a"]
+        assert results[0] == {
+            "id": "b",
+            "name": "Vuln b",
+            "host": "10.0.0.1",
+            "port": "443/tcp",
+            "severity": 9.8,
+            "threat": "High",
+            "qod": 97,
+            "description": "d",
+            "cve": ["CVE-2026-1"],
+        }
+
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [
+            ({}, "min_qod=70 severity>-0.001"),
+            ({"min_severity": 7.0, "min_qod": 0}, "min_qod=0 severity>6.999"),
+        ],
+    )
+    async def test_passes_thresholds_to_gvm(self, gmp_session_mock, kwargs, expected):
+        gmp_session_mock.get_report.return_value = _report_xml()
+        await get_report(report_id=_VALID_UUID, **kwargs)
+        gmp_session_mock.get_report.assert_called_once_with(
+            _VALID_UUID, filter_string=expected, ignore_pagination=True, details=True
+        )
+
+    async def test_results_are_capped(self, gmp_session_mock, monkeypatch):
+        monkeypatch.setattr("openvas_mcp.server.cfg.report_max_results", 1)
+        gmp_session_mock.get_report.return_value = _report_xml(
+            _result_xml("a", "5.0") + _result_xml("b", "9.8")
+        )
+        report = await get_report(report_id=_VALID_UUID)
+        assert [r["id"] for r in report["results"]] == ["b"]
+        assert report["truncated"] is True
+        assert report["result_count"] == 2
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"report_id": "nope"},
+            {"report_id": _VALID_UUID, "min_severity": 10.1},
+            {"report_id": _VALID_UUID, "min_severity": float("nan")},
+            {"report_id": _VALID_UUID, "min_qod": 101},
+            {"report_id": _VALID_UUID, "min_qod": -1},
+        ],
+    )
+    async def test_invalid_arguments(self, gmp_session_mock, kwargs):
+        result = await get_report(**kwargs)
+        assert result["error"] is True
+        assert result["code"] == "validation_error"
+        gmp_session_mock.get_report.assert_not_called()
+
+    async def test_report_not_found(self, gmp_session_mock):
+        gmp_session_mock.get_report.return_value = ET.fromstring("<get_reports_response/>")
+        result = await get_report(report_id=_VALID_UUID)
+        assert result["error"] is True
+        assert result["code"] == "not_found"
+
+    @pytest.mark.parametrize(("failure", "code"), _gvm_failures())
+    async def test_failure_returns_error_dict(self, gmp_session_mock, failure, code):
+        gmp_session_mock.get_report.side_effect = failure
+        result = await get_report(report_id=_VALID_UUID)
+        assert result["error"] is True
+        assert result["code"] == code
+
+
+# ---------------------------------------------------------------------------
 # get_scan_status
 # ---------------------------------------------------------------------------
 
@@ -1617,6 +1813,14 @@ class TestToolAuthzEnforcement:
         assert result["code"] == "forbidden"
         gmp_session_mock.get_version.assert_not_called()
         gmp_session_mock.get_feeds.assert_not_called()
+
+    async def test_list_reports_denied(self, gmp_session_mock, deny_all_policy):
+        assert (await list_reports())["code"] == "forbidden"
+        gmp_session_mock.get_reports.assert_not_called()
+
+    async def test_get_report_denied(self, gmp_session_mock, deny_all_policy):
+        assert (await get_report(report_id=_VALID_UUID))["code"] == "forbidden"
+        gmp_session_mock.get_report.assert_not_called()
 
     async def test_list_tasks_denied(self, gmp_session_mock, deny_all_policy):
         result = await list_tasks()

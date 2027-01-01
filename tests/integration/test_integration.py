@@ -14,6 +14,7 @@ Or against a gvmd running on the same host, over its Unix socket:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 
@@ -22,7 +23,9 @@ import pytest
 from openvas_mcp.server import (
     create_target,
     fetch_scan_results,
+    get_report,
     get_system_info,
+    list_reports,
     list_scan_configs,
     list_scanners,
     list_targets,
@@ -373,6 +376,96 @@ class TestResumeScan:
         result = await resume_scan(task_id="00000000-0000-0000-0000-000000000000")
         assert result.get("error") is True
         assert result["code"] in ("not_found", "gvm_response_error", "gvm_error")
+
+
+# ---------------------------------------------------------------------------
+# list_reports / get_report
+# ---------------------------------------------------------------------------
+
+
+def _report_result(severity: float, qod: int) -> str:
+    return (
+        "<result><host>10.254.254.1</host><port>80/tcp</port>"
+        f'<nvt oid="1.3.6.1.4.1.25623.1.0.1"/><severity>{severity}</severity>'
+        f"<threat>High</threat><description>test</description><qod><value>{qod}</value></qod>"
+        "</result>"
+    )
+
+
+async def _wait_until_done(gvm, task_id: str) -> None:
+    """Importing is asynchronous, and gvmd does not delete a task that is still importing."""
+    for _ in range(60):
+        if gvm.get_task(task_id).findtext("task/status") == "Done":
+            return
+        await asyncio.sleep(0.5)
+    pytest.fail("GVM did not finish importing the report")
+
+
+@pytest.fixture
+async def imported_report(gvm):
+    """Yield (task_id, report_id) of a report imported without running a scan."""
+    task_id = gvm.create_container_task(name=_name()).get("id")
+    try:
+        report_id = gvm.import_report(
+            '<report id="" format_id="a994b278-1f62-11e1-96ac-406186ea4fc5"><report>'
+            "<scan_start>2026-12-21T10:00:00Z</scan_start><results>"
+            f"{_report_result(5.0, 80)}{_report_result(9.8, 80)}{_report_result(7.5, 30)}"
+            "</results><scan_end>2026-12-21T10:06:00Z</scan_end></report></report>",
+            task_id=task_id,
+        ).get("id")
+        await _wait_until_done(gvm, task_id)
+        yield task_id, report_id
+    finally:
+        try:
+            gvm.delete_task(task_id, ultimate=True)
+        except Exception as exc:
+            _log.warning("cleanup failed: could not delete task %r: %s", task_id, exc)
+
+
+class TestReports:
+    async def test_list_reports_finds_the_report_of_a_task(self, imported_report):
+        task_id, report_id = imported_report
+        result = await list_reports(filter_string=f"task_id={task_id} rows=-1")
+        assert isinstance(result, list), f"list_reports returned error: {result}"
+        [row] = result
+        assert row["id"] == report_id
+        assert row["task_id"] == task_id
+        assert row["status"] == "Done"
+        assert row["scan_start"] == "2026-12-21T10:00:00Z"
+        assert row["severity"] == 9.8
+        assert (row["result_count"], row["total_result_count"]) == (2, 3)
+        assert row["severity_counts"]["critical"] == 1
+
+    @pytest.mark.parametrize(
+        ("kwargs", "severities"),
+        [
+            ({}, [9.8, 5.0]),
+            ({"min_qod": 0}, [9.8, 7.5, 5.0]),
+            ({"min_severity": 7.0}, [9.8]),
+        ],
+    )
+    async def test_get_report_applies_thresholds(self, imported_report, kwargs, severities):
+        _, report_id = imported_report
+        report = await get_report(report_id=report_id, **kwargs)
+        assert not report.get("error"), f"get_report returned error: {report}"
+        assert [r["severity"] for r in report["results"]] == severities
+        assert report["result_count"] == len(severities)
+        assert report["total_result_count"] == 3
+
+    async def test_nonexistent_report_returns_error(self):
+        result = await get_report(report_id="00000000-0000-0000-0000-000000000000")
+        assert result.get("error") is True
+        assert result["code"] in ("not_found", "gvm_response_error")
+
+    async def test_every_report_filter_column_is_honoured_by_gvmd(self, imported_report):
+        """gvmd ignores an unknown column, so an impossible value would still match."""
+        from openvas_mcp.server import _REPORT_FILTER_COLUMNS as columns
+
+        terms = [f"{c}=no-such-value" for c in columns.text]
+        terms += [f"{c}>99999" for c in columns.numeric]
+        terms += [f"{c}<2001-01-01" for c in columns.date]
+        ignored = [term for term in terms if await list_reports(filter_string=term) != []]
+        assert ignored == []
 
 
 # ---------------------------------------------------------------------------
