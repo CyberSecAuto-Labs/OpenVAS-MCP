@@ -1112,8 +1112,7 @@ async def start_scan(
             return tid, gmp.start_task(tid).findtext("report_id", ""), None
 
     try:
-        async with _scan_start_lock:
-            task_id, report_id, err = await asyncio.to_thread(_check_and_start)
+        task_id, report_id, err = await _under_scan_lock(_check_and_start)
     except GvmResponseError as e:
         logger.error("GMP response error", extra={"tool": "start_scan", "error": str(e)})
         return _err("gvm_response_error", str(e))
@@ -1193,8 +1192,7 @@ async def start_task(task_id: str) -> dict[str, Any]:
             return gmp.start_task(task_id).findtext("report_id", ""), None
 
     try:
-        async with _scan_start_lock:
-            report_id, err = await asyncio.to_thread(_check_and_start)
+        report_id, err = await _under_scan_lock(_check_and_start)
     except GvmResponseError as e:
         logger.error("GMP response error", extra={"tool": "start_task", "error": str(e)})
         return _err("gvm_response_error", str(e))
@@ -1347,8 +1345,7 @@ async def resume_scan(task_id: str) -> dict[str, Any]:
             return gmp.resume_task(task_id).findtext("report_id", ""), None
 
     try:
-        async with _scan_start_lock:
-            report_id, err = await asyncio.to_thread(_check_and_resume)
+        report_id, err = await _under_scan_lock(_check_and_resume)
     except GvmResponseError as e:
         logger.error("GMP response error", extra={"tool": "resume_scan", "error": str(e)})
         return _err("gvm_response_error", str(e))

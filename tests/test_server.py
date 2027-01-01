@@ -53,6 +53,14 @@ class TestElemText:
         assert _elem_text(None, "name", "fallback") == "fallback"
 
 
+@pytest.fixture
+def scan_lock(monkeypatch):
+    """A fresh lock: once contended, an asyncio.Lock is tied to that test's event loop."""
+    lock = asyncio.Lock()
+    monkeypatch.setattr("openvas_mcp.server._scan_start_lock", lock)
+    return lock
+
+
 class TestValidateUuid:
     def test_trailing_newline_is_rejected(self):
         from openvas_mcp.server import _validate_uuid
@@ -1536,13 +1544,6 @@ class TestDeleteTask:
             '<delete_task_response status="200"/>'
         )
 
-    @pytest.fixture
-    def scan_lock(self, monkeypatch):
-        """A fresh lock: once contended, an asyncio.Lock is tied to that test's event loop."""
-        lock = asyncio.Lock()
-        monkeypatch.setattr("openvas_mcp.server._scan_start_lock", lock)
-        return lock
-
     async def test_moves_the_task_to_the_trashcan(self, gmp_session_mock):
         result = await delete_task(task_id=_VALID_UUID)
         assert result == {"task_id": _VALID_UUID, "status": "moved_to_trashcan"}
@@ -2336,6 +2337,45 @@ class TestScanStartLockSerialisation:
         assert result_b["error"] is True
         assert result_b["code"] == "rate_limited"
         assert len(start_calls) == 1
+
+
+class TestCancelledLaunch:
+    @pytest.mark.parametrize(
+        ("launch", "first_request", "start_request"),
+        [
+            (lambda: start_scan(name="s", target_id=_VALID_UUID), "create_task", "start_task"),
+            (lambda: start_task(task_id=_VALID_UUID), "get_task", "start_task"),
+            (lambda: resume_scan(task_id=_VALID_UUID), "get_task", "resume_task"),
+        ],
+        ids=["start_scan", "start_task", "resume_scan"],
+    )
+    async def test_next_launch_waits_for_the_cancelled_one(
+        self, gmp_session_mock, scan_lock, launch, first_request, start_request
+    ):
+        """Cancelling cannot stop the worker thread, which still starts its scan."""
+        reading, resume = threading.Event(), threading.Event()
+
+        def _slow(*_args, **_kwargs):
+            reading.set()
+            resume.wait(5)
+            return (
+                ET.fromstring(f'<create_task_response id="{_VALID_UUID}"/>')
+                if first_request == "create_task"
+                else _task_xml(status="Stopped")
+            )
+
+        getattr(gmp_session_mock, first_request).side_effect = _slow
+        pending = asyncio.create_task(launch())
+        try:
+            assert await asyncio.to_thread(reading.wait, 5)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            assert scan_lock.locked()
+        finally:
+            resume.set()
+        await asyncio.wait_for(scan_lock.acquire(), timeout=5)
+        getattr(gmp_session_mock, start_request).assert_called_once()
 
 
 class TestStartTaskConcurrentLimit:
