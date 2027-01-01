@@ -17,7 +17,8 @@ clients:
   # Read-only agent: can query results but cannot launch, resume or stop scans.
   # start_scan, start_task and resume_scan are the scan-launching tools; all
   # are governed by max_concurrent_scans. stop_scan can stop any scan, including
-  # those started by other clients or outside MCP.
+  # those started by other clients or outside MCP. delete_task and delete_target
+  # likewise reach any task or target; "*" includes them.
   readonly:
     allowed_tools:
       - list_targets

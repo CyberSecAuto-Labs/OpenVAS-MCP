@@ -155,6 +155,8 @@ See [docs/configuration.md](docs/configuration.md) for the full reference, inclu
 | `fetch_scan_results` | Retrieve findings, optionally filtered by minimum severity |
 | `list_reports` | Return scan reports with severity and result counts, optionally narrowed with a GMP filter term |
 | `get_report` | Retrieve any report by UUID, with its findings |
+| `delete_task` | Move a task and its reports to GVM's trashcan; refused while its scan is active |
+| `delete_target` | Move a target to GVM's trashcan; refused while a task uses it |
 
 **Example:** `"Scan 192.168.1.0/24 and show me anything above severity 7"` — the agent calls `create_target` → `start_scan` → `get_scan_status` → `fetch_scan_results(min_severity=7.0)`.
 

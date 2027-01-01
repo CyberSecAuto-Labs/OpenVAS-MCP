@@ -44,6 +44,8 @@ CIDR rules are enforced when a target is created and again when a scan is launch
 
 `stop_scan` has no host check. The server does not track who started a scan, so any client allowed to use the tool can stop any scan GVM lets the service account stop, including scans started outside MCP. Leave it out of `allowed_tools` for clients that should not.
 
+`delete_task` and `delete_target` have no host check either, for the same reason: a client allowed to use them can delete any task or target the service account can. Both only move objects to GVM's trashcan. The server offers no permanent deletion and no restore, so undoing a delete, or making it final, stays with a GVM operator.
+
 ## Minimal runtime dependencies
 
 `python-gvm` for GMP, `mcp[cli]` for the MCP server, `pyyaml` for policy files. No framework beyond what the protocol requires.
@@ -75,6 +77,8 @@ CIDR rules are enforced when a target is created and again when a scan is launch
 - **A scan cannot be stopped in its first seconds.** While a task is `Requested`, gvmd has not handed it to the scanner. Stopping it then marks the task `Stopped`, yet the scanner still receives and runs the scan, out of reach of GVM (reproduced on gvmd 26.39.0 with ospd-openvas 22.10.5). `stop_scan` returns `not_ready` in that state and changes nothing; the caller retries.
 
 - **A failed stop can still show as `Stopped`.** If gvmd cannot reach the scanner, for example while it is loading its feed, it answers a stop with an error but marks the task `Stopped` anyway, and the scan stays queued in the scanner. `stop_scan` returns the error as `gvm_response_error`; a later call returns `conflict`, because GVM reports the task as stopped.
+
+- **`delete_task` refuses active tasks.** Asked to delete a running task, gvmd stops its scan as a side effect, which is unsafe in the states described above. The tool returns `conflict` instead, and the caller stops the scan first. It also refuses a status it does not know, which may be an active one. The check is advisory, as in `start_task`: a scan started outside this process between the check and the delete is not caught.
 
 - **The concurrency limit counts only `status=Running`.** Tasks in `Requested` or `Queued` are not counted, so a burst of starts can briefly overshoot `max_concurrent_scans`. `start_task` and `resume_scan` make this cheaper to trigger than `start_scan` did.
 
