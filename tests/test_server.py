@@ -53,6 +53,14 @@ class TestElemText:
         assert _elem_text(None, "name", "fallback") == "fallback"
 
 
+class TestValidateUuid:
+    def test_trailing_newline_is_rejected(self):
+        from openvas_mcp.server import _validate_uuid
+
+        assert _validate_uuid(_VALID_UUID, "task_id") is None
+        assert _validate_uuid(f"{_VALID_UUID}\n", "task_id")["code"] == "validation_error"
+
+
 def _target_xml(
     tid: str = _VALID_UUID,
     name: str = "test-target",

@@ -439,7 +439,7 @@ def _sanitize_os_error(e: OSError) -> str:
 
 def _validate_uuid(value: str, field_name: str) -> dict[str, Any] | None:
     """Return an error dict if value is not a valid UUID, else None."""
-    if not _UUID_RE.match(value):
+    if not _UUID_RE.fullmatch(value):
         return _err("validation_error", f"{field_name} must be a valid UUID, got: {value!r}")
     return None
 
