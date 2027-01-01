@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import math
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
@@ -141,14 +142,15 @@ _REPORT_FILTER_COLUMNS = _FilterColumns(
 )
 
 # Paging/sorting keywords: not columns, but honoured by gvmd.
-_FILTER_NUMERIC_CONTROLS = frozenset({"rows", "first", "min_qod"})
+_FILTER_INTEGER_CONTROLS = frozenset({"rows", "first", "min_qod"})
 _FILTER_SORT_CONTROLS = frozenset({"sort", "sort-reverse"})
-_FILTER_CONTROLS = _FILTER_NUMERIC_CONTROLS | _FILTER_SORT_CONTROLS | {"apply_overrides"}
+_FILTER_CONTROLS = _FILTER_INTEGER_CONTROLS | _FILTER_SORT_CONTROLS | {"apply_overrides"}
 
 # Boolean operators. GMP ORs adjacent terms by default, so "and" is significant.
 _FILTER_BOOLEANS = frozenset({"and", "or", "not"})
 
 _FILTER_TERM_RE = re.compile(r"^(?P<keyword>[A-Za-z_][A-Za-z0-9_-]*)(?P<op>!?[=~<>])(?P<value>.*)$")
+_FILTER_INTEGER_RE = re.compile(r"^[+-]?\d+$")
 _FILTER_NUMBER_RE = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)$")
 # Absolute dates: 2026-08-01 or 2026-08-01T14:30[:00]. The shape is matched here and
 # the calendar/clock values are range-checked in _filter_date_error, because gvmd
@@ -214,11 +216,12 @@ def _elem_int(elem: ET.Element | None, tag: str) -> int | None:
 
 
 def _elem_float(elem: ET.Element | None, tag: str) -> float | None:
-    """Return a child element's text as a float, or None if absent or unparseable."""
+    """Return a child element's text as a float, or None if absent or not a finite number."""
     try:
-        return float(_elem_text(elem, tag).strip())
+        value = float(_elem_text(elem, tag).strip())
     except (TypeError, ValueError):
         return None
+    return value if math.isfinite(value) else None
 
 
 def _task_to_dict(task: ET.Element, host_count: int | None = None) -> dict[str, Any]:
@@ -353,10 +356,7 @@ def _results_to_dicts(response: ET.Element, min_severity: float) -> list[dict[st
     """Flatten the results of a get_reports response, most severe first."""
     results: list[dict[str, Any]] = []
     for result in response.findall(".//result"):
-        try:
-            severity = float(result.findtext("severity") or "0.0")
-        except ValueError:
-            severity = 0.0
+        severity = _elem_float(result, "severity") or 0.0
         if severity < min_severity:
             continue
         results.append(
@@ -447,6 +447,15 @@ def _validate_min_severity(value: float) -> dict[str, Any] | None:
     return None
 
 
+def _severity_filter(min_severity: float) -> str:
+    """Return the GMP filter term for results of at least min_severity.
+
+    GMP has no ">=". Scores have one decimal, so the minimum is rounded up to one before
+    going just below it; otherwise gvmd would count results that the minimum excludes.
+    """
+    return f"severity>{math.ceil(round(min_severity * 10, 6)) / 10 - 0.001:.3f}"
+
+
 def _validate_name(value: str, field_name: str = "name") -> dict[str, Any] | None:
     if not value.strip():
         return _err("validation_error", f"{field_name} must not be empty")
@@ -531,9 +540,15 @@ def _validate_filter_term(
         )
     if keyword in columns.date and (reason := _filter_date_error(value)):
         return _err("validation_error", f"{field_name}: {keyword!r} {reason}")
-    if (
-        keyword in columns.numeric or keyword in _FILTER_NUMERIC_CONTROLS
-    ) and not _FILTER_NUMBER_RE.match(value):
+    if keyword in _FILTER_INTEGER_CONTROLS and not _FILTER_INTEGER_RE.match(value):
+        return _err(
+            "validation_error", f"{field_name}: {keyword!r} needs a whole number, got {value!r}"
+        )
+    if keyword == "min_qod" and not 0 <= int(value) <= 100:
+        return _err(
+            "validation_error", f"{field_name}: 'min_qod' must be between 0 and 100, got {value!r}"
+        )
+    if keyword in columns.numeric and not _FILTER_NUMBER_RE.match(value):
         return _err("validation_error", f"{field_name}: {keyword!r} needs a number, got {value!r}")
     if keyword == "apply_overrides" and value not in ("0", "1"):
         return _err(
@@ -1506,7 +1521,7 @@ async def fetch_scan_results(
                 return task_elem, None
             return task_elem, gmp.get_report(
                 report_id,
-                filter_string=f"severity>{min_severity - 0.001:.3f}",
+                filter_string=_severity_filter(min_severity),
                 ignore_pagination=True,
                 details=True,
             )
@@ -1619,7 +1634,7 @@ async def get_report(
     def _fetch(gmp: Any) -> dict[str, Any]:
         response = gmp.get_report(
             report_id,
-            filter_string=f"min_qod={min_qod} severity>{min_severity - 0.001:.3f}",
+            filter_string=f"min_qod={min_qod} {_severity_filter(min_severity)}",
             ignore_pagination=True,
             details=True,
         )

@@ -1375,6 +1375,16 @@ class TestListReports:
 
     @pytest.mark.parametrize(
         "term",
+        ["rows=2.5", "first=1.5", "min_qod=101", "min_qod=-1", "min_qod=70.5"],
+    )
+    async def test_rejects_invalid_control_values(self, gmp_session_mock, term):
+        result = await list_reports(filter_string=term)
+        assert result["error"] is True
+        assert result["code"] == "validation_error"
+        gmp_session_mock.get_reports.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "term",
         ["target=lab", "last>-7d", "total>1", "comment=x", "sort=trend", "hosts=lab", "date>soon"],
     )
     async def test_rejects_terms_gvm_ignores_for_reports(self, gmp_session_mock, term):
@@ -1418,6 +1428,9 @@ class TestGetReport:
         [
             ({}, "min_qod=70 severity>-0.001"),
             ({"min_severity": 7.0, "min_qod": 0}, "min_qod=0 severity>6.999"),
+            # Scores have one decimal, so this is 9.9 and up. gvmd must not count 9.8.
+            ({"min_severity": 9.8001}, "min_qod=70 severity>9.899"),
+            ({"min_severity": 10.0}, "min_qod=70 severity>9.999"),
         ],
     )
     async def test_passes_thresholds_to_gvm(self, gmp_session_mock, kwargs, expected):
@@ -1426,6 +1439,16 @@ class TestGetReport:
         gmp_session_mock.get_report.assert_called_once_with(
             _VALID_UUID, filter_string=expected, ignore_pagination=True, details=True
         )
+
+    @pytest.mark.parametrize("value", ["NaN", "Infinity"])
+    async def test_non_finite_severity_is_not_returned(self, gmp_session_mock, value):
+        """JSON has no NaN or Infinity."""
+        response = _report_xml(_result_xml("a", value))
+        response.find("report/report/severity/filtered").text = value
+        gmp_session_mock.get_report.return_value = response
+        report = await get_report(report_id=_VALID_UUID)
+        assert report["severity"] is None
+        assert report["results"][0]["severity"] == 0.0
 
     async def test_results_are_capped(self, gmp_session_mock, monkeypatch):
         monkeypatch.setattr("openvas_mcp.server.cfg.report_max_results", 1)
