@@ -1574,8 +1574,9 @@ async def list_reports(filter_string: str = "") -> list[dict[str, Any]] | dict[s
         filter_string: Optional GMP filter term, e.g. "task_id=<uuid> rows=-1" for the
             reports of one task, or "severity>7 and scan_end>-7d". The syntax is that of
             list_tasks: terms are combined with OR unless you write "and", dates take no
-            UTC offset, and only one page is returned unless you pass "rows=-1". The
-            columns differ from list_tasks; an unsupported one is rejected with
+            UTC offset, and only one short page is returned by default. Pass "rows=-1" for
+            as many as GVM will return, which it caps at the account's Max Rows Per Page,
+            typically 1000. The columns differ from list_tasks; an unsupported one is rejected with
             validation_error, which lists the supported ones.
     """
     filter_string = filter_string.strip()

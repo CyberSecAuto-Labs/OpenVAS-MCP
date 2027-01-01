@@ -31,7 +31,7 @@ All configuration is read from environment variables at startup. Invalid values 
 | `MCP_API_KEYS` | — | Bearer API keys for HTTP transport auth, as `token:name` pairs separated by commas (e.g. `tok1:agent,tok2:readonly`) |
 | `MCP_ALLOW_UNAUTHENTICATED` | — | Set to `1` to run HTTP transport without API key authentication — development only |
 | `MCP_POLICY_FILE` | — | Path to YAML authorization policy file; if unset, all authenticated clients have full access. Missing file = startup failure. |
-| `MCP_FILTER_VALIDATION` | `strict` | How `list_tasks` handles a GMP filter term GVM would not honour. `strict` returns `validation_error`; `warn` logs the term and passes the filter through unchanged. |
+| `MCP_FILTER_VALIDATION` | `strict` | How `list_tasks` and `list_reports` handle a GMP filter term GVM would not honour. `strict` returns `validation_error`; `warn` logs the term and passes the filter through unchanged. |
 
 > [!IMPORTANT]
 > If `MCP_API_KEYS` is not set and `MCP_ALLOW_UNAUTHENTICATED` is not explicitly set to `1`, the server will refuse to start. This prevents accidentally exposing the HTTP transport without auth.
@@ -41,7 +41,7 @@ All configuration is read from environment variables at startup. Invalid values 
 | Variable | Default | Description |
 |---|---|---|
 | `GVM_SCAN_POLL_TIMEOUT` | `3600` | Maximum seconds `get_scan_status` will poll before returning a `timeout` error. Must be a positive integer. |
-| `GVM_REPORT_MAX_RESULTS` | `2000` | Maximum results returned by `fetch_scan_results`. `0` = unlimited. Truncated responses include `{"truncated": true, "cap": N}`. |
+| `GVM_REPORT_MAX_RESULTS` | `2000` | Maximum results returned by `fetch_scan_results` and `get_report`. `0` = unlimited. Truncated responses include `"truncated": true`, and `fetch_scan_results` adds `"cap": N`. |
 | `GVM_TARGET_MAX_PAGES` | `10` | Maximum `get_targets` pages read per call by `list_targets`, and by `list_tasks` to resolve `host_count` (one page is the account's *Max Rows Per Page*, 1000 by default). Past the cap, `list_targets` omits the remaining targets and `list_tasks` returns `host_count: null` for tasks that use them; a warning is logged either way. `0` = unlimited. |
 
 > [!NOTE]
