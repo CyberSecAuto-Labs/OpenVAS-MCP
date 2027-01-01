@@ -262,18 +262,20 @@ def _scanner_to_dict(scanner: ET.Element) -> dict[str, Any]:
 
 
 def _elem_flag(elem: ET.Element, tag: str) -> bool | None:
-    """Return a child element's 0/1 text as a bool, or None if absent or unparseable."""
+    """Return a child element's 0/1 text as a bool, or None if it is anything else."""
     value = _elem_int(elem, tag)
-    return None if value is None else value != 0
+    return bool(value) if value in (0, 1) else None
 
 
 def _feed_to_dict(feed: ET.Element) -> dict[str, Any]:
-    """Flatten a GMP <feed> element."""
+    """Flatten a GMP <feed> element. syncing is None when gvmd could not get the status."""
+    syncing = feed.find("currently_syncing") is not None
+    unknown = not syncing and feed.find("sync_not_available") is not None
     return {
         "type": _elem_text(feed, "type"),
         "name": _elem_text(feed, "name"),
         "version": _elem_text(feed, "version"),
-        "syncing": feed.find("currently_syncing") is not None,
+        "syncing": None if unknown else syncing,
         "status_error": _elem_text(feed.find("sync_not_available"), "error"),
     }
 
@@ -681,9 +683,10 @@ async def get_system_info() -> dict[str, Any]:
     report. feed_resources_access is false when this server's GVM account cannot see
     the scan configs that come from the feed. A null flag means GVM did not report it.
 
-    In feeds, type is NVT, SCAP, CERT or GVMD_DATA; a type is absent when GVM cannot
-    read that feed. syncing is true while a feed update runs. status_error says why GVM
-    could not get the feed's status, for example because the scanner is still starting.
+    In feeds, type is NVT, SCAP, CERT or GVMD_DATA. NVT is always listed; another type
+    is absent when GVM cannot read that feed. syncing is true while a feed update runs,
+    and null when GVM could not get the feed's status. status_error then says why, for
+    example because the scanner is still starting.
     version is the feed release GVM has; its data may still be loading.
     """
 

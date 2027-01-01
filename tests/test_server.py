@@ -409,7 +409,7 @@ class TestGetSystemInfo:
                     "type": "NVT",
                     "name": "",
                     "version": "",
-                    "syncing": False,
+                    "syncing": None,
                     "status_error": "Scanner is still starting",
                 },
                 {
@@ -436,9 +436,17 @@ class TestGetSystemInfo:
         assert result["feed_resources_access"] is None
         assert result["feeds"] == []
 
+    @pytest.mark.parametrize("value", ["2", "-1", "yes"])
+    async def test_unexpected_flag_values_are_null(self, gmp_session_mock, value):
+        gmp_session_mock.get_feeds.return_value = ET.fromstring(
+            f"<r><feed_resources_access>{value}</feed_resources_access></r>"
+        )
+        assert (await get_system_info())["feed_resources_access"] is None
+
+    @pytest.mark.parametrize("request_name", ["get_version", "get_feeds"])
     @pytest.mark.parametrize(("failure", "code"), _gvm_failures())
-    async def test_failure_returns_error_dict(self, gmp_session_mock, failure, code):
-        gmp_session_mock.get_feeds.side_effect = failure
+    async def test_failure_returns_error_dict(self, gmp_session_mock, request_name, failure, code):
+        getattr(gmp_session_mock, request_name).side_effect = failure
         result = await get_system_info()
         assert result["error"] is True
         assert result["code"] == code
