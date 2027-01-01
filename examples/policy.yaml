@@ -27,6 +27,8 @@ clients:
       - get_system_info
       - get_scan_status
       - fetch_scan_results
+      - list_reports
+      - get_report
     allowed_cidrs: ["*"]
 
   # Scoped agent: full workflow, restricted to RFC 1918 ranges

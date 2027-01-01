@@ -153,6 +153,8 @@ See [docs/configuration.md](docs/configuration.md) for the full reference, inclu
 | `resume_scan` | Resume a stopped or interrupted scan, skipping the hosts already finished |
 | `get_scan_status` | Poll status and progress of a running scan |
 | `fetch_scan_results` | Retrieve findings, optionally filtered by minimum severity |
+| `list_reports` | Return scan reports with severity and result counts, optionally narrowed with a GMP filter term |
+| `get_report` | Retrieve any report by UUID, with its findings |
 
 **Example:** `"Scan 192.168.1.0/24 and show me anything above severity 7"` — the agent calls `create_target` → `start_scan` → `get_scan_status` → `fetch_scan_results(min_severity=7.0)`.
 
