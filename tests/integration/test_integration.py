@@ -22,6 +22,8 @@ import pytest
 
 from openvas_mcp.server import (
     create_target,
+    delete_target,
+    delete_task,
     fetch_scan_results,
     get_report,
     get_system_info,
@@ -473,6 +475,61 @@ class TestReports:
 
         assert await matches("status=Done")
         assert [term for term in terms if await matches(term)] == []
+
+
+# ---------------------------------------------------------------------------
+# delete_target / delete_task
+# ---------------------------------------------------------------------------
+
+
+class TestDelete:
+    async def test_deleted_target_goes_to_the_trashcan(self, gvm):
+        target = await create_target(name=_name(), hosts="10.254.254.1")
+        try:
+            result = await delete_target(target_id=target["id"])
+            assert result == {"target_id": target["id"], "status": "moved_to_trashcan"}
+            assert target["id"] not in {t["id"] for t in await list_targets()}
+            assert (await delete_target(target_id=target["id"])) == result
+            # Restoring fails unless the target is in the trashcan.
+            gvm.restore_from_trashcan(target["id"])
+        finally:
+            gvm.delete_target(target["id"], ultimate=True)
+
+    async def test_deleted_task_goes_to_the_trashcan_with_its_report(self, gvm, imported_report):
+        task_id, report_id = imported_report
+        result = await delete_task(task_id=task_id)
+        assert result == {"task_id": task_id, "status": "moved_to_trashcan"}
+        assert (await get_report(report_id=report_id)).get("error") is True
+        gvm.restore_from_trashcan(task_id)
+        assert (await get_report(report_id=report_id))["id"] == report_id
+
+    async def test_nonexistent_ids_return_errors(self):
+        missing = "00000000-0000-0000-0000-000000000000"
+        for result in (await delete_target(target_id=missing), await delete_task(task_id=missing)):
+            assert result.get("error") is True
+            assert result["code"] in ("not_found", "gvm_response_error")
+
+    async def test_target_used_by_a_task_is_refused(self, gvm):
+        configs = await list_scan_configs()
+        if not configs:
+            pytest.skip("no scan configs on this GVM (feed not synced)")
+        target = await create_target(name=_name(), hosts="10.254.254.1")
+        task_id = None
+        try:
+            task_id = gvm.create_task(
+                name=_name(),
+                config_id=configs[0]["id"],
+                target_id=target["id"],
+                scanner_id="08b69003-5fc2-4037-a479-93b440211c73",
+            ).get("id")
+            result = await delete_target(target_id=target["id"])
+            assert result.get("error") is True
+            assert result["code"] == "gvm_response_error"
+            assert "in use" in result["message"]
+        finally:
+            if task_id:
+                gvm.delete_task(task_id, ultimate=True)
+            gvm.delete_target(target["id"], ultimate=True)
 
 
 # ---------------------------------------------------------------------------

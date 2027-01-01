@@ -32,6 +32,8 @@ mcp = MCPServer("openvas")
 KNOWN_TOOLS: frozenset[str] = frozenset(
     {
         "create_target",
+        "delete_target",
+        "delete_task",
         "start_scan",
         "start_task",
         "stop_scan",
@@ -51,7 +53,8 @@ KNOWN_TOOLS: frozenset[str] = frozenset(
 # Serialises the check-and-start sequence in start_scan, start_task and resume_scan
 # to prevent a TOCTOU race where concurrent callers all observe active < max_scans
 # and all proceed. Process-local: it does not serialise across replicas, nor
-# against scans started outside MCP.
+# against scans started outside MCP. delete_task takes it too, so that it does not
+# delete a task that is being started.
 _scan_start_lock = asyncio.Lock()
 
 
@@ -714,16 +717,31 @@ async def list_targets() -> list[dict[str, Any]] | dict[str, Any]:
     return result
 
 
-async def _read_gvm(
+async def _under_scan_lock(call: Callable[[], _T]) -> _T:
+    """Run a blocking call in a thread, holding _scan_start_lock until the thread ends.
+
+    Cancelling the caller does not stop the thread, so an "async with" would release the
+    lock while GVM is still being changed. A caller cancelled before it gets the lock
+    runs nothing.
+    """
+    await _scan_start_lock.acquire()
+    worker = asyncio.ensure_future(asyncio.to_thread(call))
+    worker.add_done_callback(lambda _: _scan_start_lock.release())
+    return await asyncio.shield(worker)
+
+
+async def _run_gvm(
     tool: str,
     fetch: Callable[[Any], _T],
     params: dict[str, Any] | None = None,
     invalid: dict[str, Any] | None = None,
+    hold_scan_lock: bool = False,
 ) -> _T | dict[str, Any]:
-    """Authorize and run a read-only GMP fetch.
+    """Authorize a client and run its GMP calls, mapping failures to error dicts.
 
     params are the client's arguments, for the log. invalid is the error found when
     validating them; it is returned only once the client is known to be allowed.
+    hold_scan_lock keeps scans from being launched meanwhile.
     """
     identity = get_current_client()
     client_id = identity.client_id if identity else "stdio"
@@ -742,7 +760,10 @@ async def _read_gvm(
             return fetch(gmp)
 
     try:
-        result = await asyncio.to_thread(_call)
+        if hold_scan_lock:
+            result = await _under_scan_lock(_call)
+        else:
+            result = await asyncio.to_thread(_call)
     except GvmResponseError as e:
         logger.error("GMP response error", extra={"tool": tool, "error": str(e)})
         return _err("gvm_response_error", str(e))
@@ -771,7 +792,7 @@ async def _list_resources(
     to_dict: Callable[[ET.Element], dict[str, Any]],
 ) -> list[dict[str, Any]] | dict[str, Any]:
     """Authorize, fetch and normalize a read-only GMP listing that takes no parameters."""
-    return await _read_gvm(tool, lambda gmp: [to_dict(elem) for elem in fetch(gmp).findall(tag)])
+    return await _run_gvm(tool, lambda gmp: [to_dict(elem) for elem in fetch(gmp).findall(tag)])
 
 
 @mcp.tool()
@@ -834,7 +855,7 @@ async def get_system_info() -> dict[str, Any]:
             "feeds": [_feed_to_dict(feed) for feed in feeds.findall("feed")],
         }
 
-    return await _read_gvm("get_system_info", _fetch)
+    return await _run_gvm("get_system_info", _fetch)
 
 
 @mcp.tool()
@@ -1595,7 +1616,7 @@ async def list_reports(filter_string: str = "") -> list[dict[str, Any]] | dict[s
             validation_error, which lists the supported ones.
     """
     filter_string = filter_string.strip()
-    return await _read_gvm(
+    return await _run_gvm(
         "list_reports",
         lambda gmp: [
             _report_to_dict(report)
@@ -1649,9 +1670,75 @@ async def get_report(
             logger.warning("report results truncated", extra={"tool": "get_report", "cap": cap})
         return {**_report_to_dict(report), "results": results, "truncated": truncated}
 
-    return await _read_gvm(
+    return await _run_gvm(
         "get_report",
         _fetch,
         params={"report_id": report_id, "min_severity": min_severity, "min_qod": min_qod},
         invalid=invalid,
+    )
+
+
+@mcp.tool()
+async def delete_target(target_id: str) -> dict[str, Any]:
+    """Move a scan target to GVM's trashcan, from where it can be restored in GVM.
+
+    GVM refuses with gvm_response_error while a task uses the target: delete those
+    tasks first. Success is also returned for a target that is already in the trashcan.
+
+    Args:
+        target_id: UUID of the target to delete.
+    """
+
+    def _delete(gmp: Any) -> dict[str, Any]:
+        gmp.delete_target(target_id, ultimate=False)
+        return {"target_id": target_id, "status": "moved_to_trashcan"}
+
+    return await _run_gvm(
+        "delete_target",
+        _delete,
+        params={"target_id": target_id},
+        invalid=_validate_uuid(target_id, "target_id"),
+    )
+
+
+@mcp.tool()
+async def delete_task(task_id: str) -> dict[str, Any]:
+    """Move a scan task and its reports to GVM's trashcan, from where it can be restored in GVM.
+
+    The reports cannot be read while the task is in the trashcan. An active task returns
+    a conflict error: use stop_scan first. The returned status is "moved_to_trashcan", or
+    "delete_requested" if GVM has only accepted the request, which it may not carry out.
+    In that case call list_tasks with "uuid=<task_id>": an empty list means it is gone.
+
+    Args:
+        task_id: UUID of the scan task to delete.
+    """
+
+    def _check_and_delete(gmp: Any) -> dict[str, Any]:
+        task = gmp.get_task(task_id).find("task")
+        if task is None:
+            return _err("not_found", f"Task {task_id} not found")
+        # gvmd would stop an active scan itself, but that is not safe in every state (see
+        # stop_scan), and a delete should not end a scan without saying so. An unknown
+        # status is refused too, because it may be an active one.
+        status = _elem_text(task, "status")
+        if status not in _NOT_RUNNING_TASK_STATES:
+            return _err(
+                "conflict",
+                f"Task {task_id} may be active (status: {status or 'not reported'}) and was not "
+                "deleted; if a scan is running, stop it first",
+            )
+        # 202 means gvmd accepted the request but has not deleted the task.
+        deleted = gmp.delete_task(task_id, ultimate=False).get("status") == "200"
+        return {
+            "task_id": task_id,
+            "status": "moved_to_trashcan" if deleted else "delete_requested",
+        }
+
+    return await _run_gvm(
+        "delete_task",
+        _check_and_delete,
+        params={"task_id": task_id},
+        invalid=_validate_uuid(task_id, "task_id"),
+        hold_scan_lock=True,
     )

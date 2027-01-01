@@ -13,6 +13,8 @@ from openvas_mcp.policy import ClientPolicy, Policy, get_policy, set_policy
 from openvas_mcp.server import (
     KNOWN_TOOLS,
     create_target,
+    delete_target,
+    delete_task,
     fetch_scan_results,
     get_report,
     get_scan_status,
@@ -1491,6 +1493,150 @@ class TestGetReport:
 
 
 # ---------------------------------------------------------------------------
+# delete_target / delete_task
+# ---------------------------------------------------------------------------
+
+
+class TestDeleteTarget:
+    async def test_moves_the_target_to_the_trashcan(self, gmp_session_mock):
+        gmp_session_mock.delete_target.return_value = ET.fromstring(
+            '<delete_target_response status="200"/>'
+        )
+        result = await delete_target(target_id=_VALID_UUID)
+        assert result == {"target_id": _VALID_UUID, "status": "moved_to_trashcan"}
+        gmp_session_mock.delete_target.assert_called_once_with(_VALID_UUID, ultimate=False)
+
+    async def test_invalid_uuid(self, gmp_session_mock):
+        result = await delete_target(target_id="nope")
+        assert result["error"] is True
+        assert result["code"] == "validation_error"
+        gmp_session_mock.delete_target.assert_not_called()
+
+    @pytest.mark.parametrize(("failure", "code"), _gvm_failures())
+    async def test_failure_returns_error_dict(self, gmp_session_mock, failure, code):
+        gmp_session_mock.delete_target.side_effect = failure
+        result = await delete_target(target_id=_VALID_UUID)
+        assert result["error"] is True
+        assert result["code"] == code
+
+
+class TestDeleteTask:
+    @pytest.fixture(autouse=True)
+    def _responses(self, gmp_session_mock):
+        gmp_session_mock.get_task.return_value = _task_xml(status="Done")
+        gmp_session_mock.delete_task.return_value = ET.fromstring(
+            '<delete_task_response status="200"/>'
+        )
+
+    @pytest.fixture
+    def scan_lock(self, monkeypatch):
+        """A fresh lock: once contended, an asyncio.Lock is tied to that test's event loop."""
+        lock = asyncio.Lock()
+        monkeypatch.setattr("openvas_mcp.server._scan_start_lock", lock)
+        return lock
+
+    async def test_moves_the_task_to_the_trashcan(self, gmp_session_mock):
+        result = await delete_task(task_id=_VALID_UUID)
+        assert result == {"task_id": _VALID_UUID, "status": "moved_to_trashcan"}
+        gmp_session_mock.delete_task.assert_called_once_with(_VALID_UUID, ultimate=False)
+
+    async def test_accepted_request_is_not_reported_as_deleted(self, gmp_session_mock):
+        """gvmd answers 202 when it has not deleted the task, and may never do so."""
+        gmp_session_mock.delete_task.return_value = ET.fromstring(
+            '<delete_task_response status="202"/>'
+        )
+        result = await delete_task(task_id=_VALID_UUID)
+        assert result["status"] == "delete_requested"
+
+    @pytest.mark.parametrize(
+        "status", ["Requested", "Queued", "Running", "Stop Requested", "Processing"]
+    )
+    async def test_active_task_is_not_deleted(self, gmp_session_mock, status):
+        """gvmd would stop the scan, which is stop_scan's job and unsafe when Requested."""
+        gmp_session_mock.get_task.return_value = _task_xml(status=status)
+        result = await delete_task(task_id=_VALID_UUID)
+        assert result["error"] is True
+        assert result["code"] == "conflict"
+        assert status in result["message"]
+        gmp_session_mock.delete_task.assert_not_called()
+
+    @pytest.mark.parametrize("status", ["", "Some New State"])
+    async def test_task_with_unknown_status_is_not_deleted(self, gmp_session_mock, status):
+        """It might be active, and deleting an active task stops its scan."""
+        gmp_session_mock.get_task.return_value = _task_xml(status=status)
+        result = await delete_task(task_id=_VALID_UUID)
+        assert result["error"] is True
+        assert result["code"] == "conflict"
+        gmp_session_mock.delete_task.assert_not_called()
+
+    async def test_task_not_found(self, gmp_session_mock):
+        gmp_session_mock.get_task.return_value = ET.fromstring("<get_tasks_response/>")
+        result = await delete_task(task_id=_VALID_UUID)
+        assert result["error"] is True
+        assert result["code"] == "not_found"
+        gmp_session_mock.delete_task.assert_not_called()
+
+    async def test_invalid_uuid(self, gmp_session_mock):
+        result = await delete_task(task_id="nope")
+        assert result["error"] is True
+        assert result["code"] == "validation_error"
+        gmp_session_mock.get_task.assert_not_called()
+
+    async def test_waits_for_a_scan_launch(self, gmp_session_mock, scan_lock):
+        """Otherwise a task being started could be deleted after its status was read."""
+        async with scan_lock:
+            pending = asyncio.create_task(delete_task(task_id=_VALID_UUID))
+            await asyncio.sleep(0.05)
+            gmp_session_mock.get_task.assert_not_called()
+        assert (await pending)["status"] == "moved_to_trashcan"
+
+    async def test_cancelled_while_waiting_deletes_nothing(self, gmp_session_mock, scan_lock):
+        async with scan_lock:
+            pending = asyncio.create_task(delete_task(task_id=_VALID_UUID))
+            await asyncio.sleep(0.05)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        await asyncio.sleep(0.05)
+        gmp_session_mock.get_task.assert_not_called()
+
+    async def test_cancelled_delete_keeps_scan_launches_waiting(self, gmp_session_mock, scan_lock):
+        """Cancelling cannot stop the worker thread, which may still delete the task."""
+        reading, resume = threading.Event(), threading.Event()
+
+        def _slow_read(_task_id):
+            reading.set()
+            resume.wait(5)
+            return _task_xml(status="Done")
+
+        gmp_session_mock.get_task.side_effect = _slow_read
+        pending = asyncio.create_task(delete_task(task_id=_VALID_UUID))
+        try:
+            assert await asyncio.to_thread(reading.wait, 5)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            assert scan_lock.locked()
+        finally:
+            resume.set()
+        await asyncio.wait_for(scan_lock.acquire(), timeout=5)
+        scan_lock.release()
+        gmp_session_mock.delete_task.assert_called_once()
+
+    async def test_refusals_do_not_wait_for_a_scan_launch(self, deny_all_policy, scan_lock):
+        async with scan_lock:
+            result = await asyncio.wait_for(delete_task(task_id=_VALID_UUID), timeout=1)
+        assert result["code"] == "forbidden"
+
+    @pytest.mark.parametrize(("failure", "code"), _gvm_failures())
+    async def test_failure_returns_error_dict(self, gmp_session_mock, failure, code):
+        gmp_session_mock.delete_task.side_effect = failure
+        result = await delete_task(task_id=_VALID_UUID)
+        assert result["error"] is True
+        assert result["code"] == code
+
+
+# ---------------------------------------------------------------------------
 # get_scan_status
 # ---------------------------------------------------------------------------
 
@@ -1844,6 +1990,15 @@ class TestToolAuthzEnforcement:
     async def test_get_report_denied(self, gmp_session_mock, deny_all_policy):
         assert (await get_report(report_id=_VALID_UUID))["code"] == "forbidden"
         gmp_session_mock.get_report.assert_not_called()
+
+    async def test_delete_target_denied(self, gmp_session_mock, deny_all_policy):
+        assert (await delete_target(target_id=_VALID_UUID))["code"] == "forbidden"
+        gmp_session_mock.delete_target.assert_not_called()
+
+    async def test_delete_task_denied(self, gmp_session_mock, deny_all_policy):
+        assert (await delete_task(task_id=_VALID_UUID))["code"] == "forbidden"
+        gmp_session_mock.get_task.assert_not_called()
+        gmp_session_mock.delete_task.assert_not_called()
 
     async def test_list_tasks_denied(self, gmp_session_mock, deny_all_policy):
         result = await list_tasks()
