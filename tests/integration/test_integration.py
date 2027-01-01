@@ -459,13 +459,20 @@ class TestReports:
 
     async def test_every_report_filter_column_is_honoured_by_gvmd(self, imported_report):
         """gvmd ignores an unknown column, so an impossible value would still match."""
+        _, report_id = imported_report
         from openvas_mcp.server import _REPORT_FILTER_COLUMNS as columns
 
         terms = [f"{c}=no-such-value" for c in columns.text]
         terms += [f"{c}>99999" for c in columns.numeric]
         terms += [f"{c}<2001-01-01" for c in columns.date]
-        ignored = [term for term in terms if await list_reports(filter_string=term) != []]
-        assert ignored == []
+
+        async def matches(term: str) -> bool:
+            result = await list_reports(filter_string=f"uuid={report_id} and {term}")
+            assert isinstance(result, list), f"list_reports returned error: {result}"
+            return bool(result)
+
+        assert await matches("status=Done")
+        assert [term for term in terms if await matches(term)] == []
 
 
 # ---------------------------------------------------------------------------
